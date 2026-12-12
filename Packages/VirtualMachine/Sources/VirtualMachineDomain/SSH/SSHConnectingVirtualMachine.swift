@@ -2,48 +2,53 @@ import Foundation
 import LoggingDomain
 import SSHDomain
 
-private enum StartVirtualMachineValue {
-    case virtualMachineTerminated
-    case sshConnectionCompleted
-}
-
-private enum StartVirtualMachineError: LocalizedError, CustomDebugStringConvertible {
-    case failedStartingVirtualMachine(Error)
-    case failedEstablishingSSHConnection(Error)
-    case cancelled
+enum RunnerStartupError: LocalizedError {
+    case timedOut(String)
 
     var errorDescription: String? {
-        debugDescription
-    }
-
-    var debugDescription: String {
         switch self {
-        case let .failedStartingVirtualMachine(error):
-            "Failed starting virtual machine: \(error.localizedDescription)"
-        case let .failedEstablishingSSHConnection(error):
-            "Failed establishing SSH connection: \(error.localizedDescription)"
-        case .cancelled:
-            "Task was cancelled"
+        case let .timedOut(name):
+            return "Timed out waiting for VM \(name) to boot and register its runner"
         }
     }
 }
 
-private typealias StartVirtualMachineResult = Result<StartVirtualMachineValue, StartVirtualMachineError>
+private actor BootState {
+    private var useARP = false
+    private(set) var ready = false
+    private var busy = false
+    private var probing = false
+
+    func begin(useARP: Bool) {
+        self.useARP = useARP
+        ready = false
+        busy = false
+    }
+
+    func markReady() { ready = true }
+    func markBusy() { busy = true }
+
+    func beginIdleCheck() -> Bool? {
+        guard ready, !busy, !probing else { return nil }
+        probing = true
+        return useARP
+    }
+
+    func finishIdleCheck(_ result: Bool) -> Bool {
+        probing = false
+        return result && !busy
+    }
+}
 
 public final class SSHConnectingVirtualMachine<SSHClientType: SSHClient>: VirtualMachine {
-    public var name: String {
-        virtualMachine.name
-    }
-    public var canStart: Bool {
-        virtualMachine.canStart
-    }
-    public var runnerLabels: String? {
-        virtualMachine.runnerLabels
-    }
+    public var name: String { virtualMachine.name }
+    public var canStart: Bool { virtualMachine.canStart }
+    public var runnerLabels: String? { virtualMachine.runnerLabels }
 
     private let logger: Logger
     private let virtualMachine: VirtualMachine
     private let sshClient: VirtualMachineSSHClient<SSHClientType>
+    private let boot = BootState()
 
     public init(
         logger: Logger,
@@ -56,40 +61,67 @@ public final class SSHConnectingVirtualMachine<SSHClientType: SSHClient>: Virtua
     }
 
     public func start(netBridgedAdapter: String?, isHeadless: Bool) async throws {
-        try await withThrowingTaskGroup(of: StartVirtualMachineResult.self) { group in
-            group.addTask {
-                return try await self.startVirtualMachine(netBridgedAdapter: netBridgedAdapter, isHeadless: isHeadless)
+        try await start(netBridgedAdapter: netBridgedAdapter, isHeadless: isHeadless) { _ in }
+    }
+
+    public func start(
+        netBridgedAdapter: String?,
+        isHeadless: Bool,
+        onProgress: @escaping @Sendable (VirtualMachineProgress) async -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        let useARP = netBridgedAdapter != nil
+        let deadline = ContinuousClock.now.advanced(by: sshClient.startupTimeout)
+        await boot.begin(useARP: useARP)
+        // A deadline or setup failure must cancel Tart immediately, even if a pending
+        // SSH handshake only wakes up when its underlying VM shuts down.
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            defer { group.cancelAll() }
+            group.addTask { [virtualMachine] in
+                try Task.checkCancellation()
+                try await virtualMachine.start(netBridgedAdapter: netBridgedAdapter, isHeadless: isHeadless)
+                return true
             }
-            group.addTask {
-                return try await self.connect(to: self.virtualMachine, shouldUseArpResolver: netBridgedAdapter != nil)
-            }
-            for try await result in group {
-                switch result {
-                case let .success(value):
-                    switch value {
-                    case .virtualMachineTerminated:
-                        // In the happy path, the SSH connection has already been established,
-                        // but we'll cancel it in the odd case that it hasn't.
-                        group.cancelAll()
-                    case .sshConnectionCompleted:
-                        // Nothing to do. The virtual machine should keep running.
-                        break
-                    }
-                case let .failure(error):
-                    switch error {
-                    case .failedStartingVirtualMachine, .failedEstablishingSSHConnection:
-                        // If we fail to start the virtual machine or establish the SSH connection,
-                        // then we'll cancel the other operations. This ensures the virtual machine is
-                        // shut down and enables the VirtualMachineFleet to start a new virtual machine.
-                        group.cancelAll()
-                        throw error
-                    case .cancelled:
-                        // The operation was canceled, so there's nothing left for us to do.
-                        break
-                    }
+            group.addTask { [sshClient, virtualMachine, boot] in
+                try await sshClient.prepareRunner(on: virtualMachine, shouldUseArpResolver: useARP, deadline: deadline) { progress in
+                    if progress == .ready { await boot.markReady() }
+                    if progress == .busy { await boot.markBusy() }
+                    await onProgress(progress)
                 }
+                return false
             }
+            group.addTask { [boot, name] in
+                try await Task.sleep(until: deadline, clock: .continuous)
+                guard await boot.ready else { throw RunnerStartupError.timedOut(name) }
+                return false
+            }
+            // Finishing setup or the job-start monitor does not finish the VM.
+            for try await terminated in group where terminated { return }
         }
+        try Task.checkCancellation()
+    }
+
+    public func confirmIdle() async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: VirtualMachineIdleCheck.timeout)
+        guard !Task.isCancelled, let useARP = await boot.beginIdleCheck() else { return false }
+        // A pending NIO handshake might ignore cancellation. Return an inconclusive
+        // answer at the deadline, but never pile up probes while the first one closes.
+        let (answers, continuation) = AsyncStream<Bool>.makeStream()
+        let check = Task { [boot, virtualMachine, sshClient] in
+            let idle = await sshClient.confirmIdle(on: virtualMachine, shouldUseArpResolver: useARP)
+            continuation.yield(await boot.finishIdleCheck(idle))
+        }
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            continuation.finish()
+        }
+        defer {
+            check.cancel()
+            timer.cancel()
+            continuation.finish()
+        }
+        var iterator = answers.makeAsyncIterator()
+        return await iterator.next() == true && !Task.isCancelled && ContinuousClock.now < deadline
     }
 
     public func clone(named newName: String, isInsecure: Bool) async throws -> VirtualMachine {
@@ -115,44 +147,5 @@ public final class SSHConnectingVirtualMachine<SSHClientType: SSHClient>: Virtua
 
     public func getIPAddress(shouldUseArpResolver: Bool) async throws -> String {
         try await virtualMachine.getIPAddress(shouldUseArpResolver: shouldUseArpResolver)
-    }
-}
-
-private extension SSHConnectingVirtualMachine {
-    private func startVirtualMachine(
-        netBridgedAdapter: String?,
-        isHeadless: Bool
-    ) async throws -> StartVirtualMachineResult {
-        do {
-            try await self.virtualMachine.start(netBridgedAdapter: netBridgedAdapter, isHeadless: isHeadless)
-            return .success(.virtualMachineTerminated)
-        } catch {
-            if error is CancellationError {
-                return .failure(.cancelled)
-            } else {
-                return .failure(.failedStartingVirtualMachine(error))
-            }
-        }
-    }
-
-    private func connect(
-        to virtualMachine: VirtualMachine,
-        shouldUseArpResolver: Bool
-    ) async throws -> StartVirtualMachineResult {
-        do {
-            let connection = try await sshClient.connect(to: virtualMachine, shouldUseArpResolver: shouldUseArpResolver)
-            try await connection.close()
-            return .success(.sshConnectionCompleted)
-        } catch {
-            if error is CancellationError {
-                return .failure(.cancelled)
-            } else {
-                logger.error(error.localizedDescription)
-                logger.error(
-                    "Could not connect to the virtual machine over SSH, so the virtual machine will be shut down."
-                )
-                return .failure(.failedEstablishingSSHConnection(error))
-            }
-        }
     }
 }

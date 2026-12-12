@@ -1,6 +1,6 @@
 import Foundation
 
-public protocol GitHubCredentialsStore: AnyObject {
+public protocol GitHubCredentialsStore: AnyObject, Sendable {
     var organizationName: String? { get }
     var repositoryName: String? { get }
     var ownerName: String? { get }

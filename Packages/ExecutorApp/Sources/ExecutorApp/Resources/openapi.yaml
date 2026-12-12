@@ -45,6 +45,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/ExecutorStatusResponse"
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /pause:
+    post:
+      tags: [Jobs]
+      summary: Pause or resume new VM starts
+      description: >-
+        Set paused to true to stop new VM starts while existing machines finish.
+        Set it to false to resume scheduling pending jobs. Repeated requests are safe.
+        Startup cleanup temporarily blocks new starts even after a resume request. A restart clears manual pause.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExecutorPauseState" }
+      responses:
+        "200":
+          description: Confirmed pause state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutorPauseState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /settings:
     get:
       tags: [Settings]
@@ -97,7 +118,8 @@ paths:
     post:
       tags: [Jobs]
       summary: Cancel a single job by id
-      description: Cancels any running VM task for the job and drops it from the queues.
+      description: Stops a confirmed assignment or an unassigned VM when safe and drops local demand.
+        VM cleanup is asynchronous. Cancel routed jobs on the router.
       parameters:
         - $ref: "#/components/parameters/JobId"
       responses:
@@ -114,10 +136,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CancelResponse"
+        "409":
+          description: The job is tracked but its runner cannot be safely identified or confirmed idle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+  /jobs/{id}/retire:
+    post:
+      tags: [Jobs]
+      summary: Request idle retirement of one routed VM generation
+      description: The router supplies the creator job ID and the exact VM name. The executor rechecks activity after a grace period.
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vmName]
+              properties:
+                vmName: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Whether the executor accepted the retirement check.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /jobs/cancel:
     post:
       tags: [Jobs]
       summary: Cancel jobs by label set
+      description: For an assigned VM, match the exact labels of the running job, which can differ from the VM's registered labels.
       requestBody:
         required: true
         content:
@@ -133,13 +189,18 @@ paths:
                 $ref: "#/components/schemas/CancelResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: The executor could not verify every matching runner. The response lists assignments it did stop.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CancelResponse" }
   /jobs/cancel-all:
     post:
       tags: [Jobs]
       summary: Cancel every active job
       responses:
         "200":
-          description: All active jobs were cancelled.
+          description: Pending demand was removed and all managed runner tasks were asked to stop.
           content:
             application/json:
               schema:
@@ -174,9 +235,9 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409":
           description: >-
-            Nothing was started. `virtual_machine_exists` means a machine for this job id is
-            already running here and `force` will not override it — cancel the job first.
-            `already_tracked` and `at_capacity` are both overridden by `force`.
+            Nothing was started. Resume a `paused` executor before dispatching work.
+            `virtual_machine_exists` means a machine for this job id is already running here.
+            `force` only overrides `already_tracked` and `at_capacity`.
           content:
             application/json:
               schema:
@@ -187,6 +248,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExecutorDispatchResponse"
+  /github/runner-events:
+    post:
+      tags: [GitHub]
+      summary: Forward a confirmed GitHub assignment or completion to its exact runner
+      description: Used by the router. An unknown runner name has no effect. Completion schedules retirement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jobId, runnerName, completed]
+              properties:
+                jobId: { type: integer, minimum: 1 }
+                runnerName: { type: string, minLength: 1 }
+                completed: { type: boolean }
+                labels:
+                  type: array
+                  uniqueItems: true
+                  items: { type: string }
+                  description: Exact labels requested by the assigned GitHub job. Older routers may omit this field.
+      responses:
+        "200":
+          description: The event was received.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: received }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /github/job-observations:
     post:
       tags: [GitHub]
@@ -333,8 +427,12 @@ paths:
       parameters:
         - $ref: "#/components/parameters/VmName"
       responses:
+        "202":
+          description: Standalone VM cancellation accepted. Follow cleanup through the jobs and status endpoints.
         "204":
-          description: The virtual machine was deleted.
+          description: The unmanaged virtual machine was deleted.
+        "409":
+          description: Startup cleanup is active or this allocation must be cancelled on the router.
         "401": { $ref: "#/components/responses/Unauthorized" }
         "500": { $ref: "#/components/responses/ServerError" }
   /images/pull:
@@ -424,6 +522,11 @@ components:
       description: >-
         `pending` = queued; `in_progress` = reported running by GitHub; `active` = a VM still
         exists for the job though it is no longer tracked as pending/in-progress.
+    ExecutorPauseState:
+      type: object
+      required: [paused]
+      properties:
+        paused: { type: boolean }
     ExecutorStatusResponse:
       type: object
       required:
@@ -431,6 +534,19 @@ components:
          virtualMachineLimit, cpuLimit, cpuUsed, totalMemory, memoryUsed]
       properties:
         hostname: { type: string }
+        paused:
+          type: boolean
+          description: True when new VM starts are blocked. Older executors omit this field.
+        startupComplete:
+          type: boolean
+          description: The executor finished sweeping managed VMs left by its previous process.
+        cleanupFailedVMs:
+          type: array
+          items: { type: string }
+          description: VM names awaiting cleanup after a deletion failure.
+        readyForMaintenance:
+          type: boolean
+          description: The executor is manually paused and startup and managed VM cleanup are complete.
         inProgressJobs: { type: integer }
         pendingJobs: { type: integer }
         startedPendingJobs: { type: integer }
@@ -485,6 +601,9 @@ components:
           type: integer
           description: Aggregate memory capacity available to virtual machines, in binary MB.
         loggingEndpoint: { type: [string, "null"] }
+        provisioningTimeoutSeconds: { type: integer, minimum: 1, default: 1800 }
+        startupTimeoutSeconds: { type: integer, minimum: 1, default: 300 }
+        idleTimeoutSeconds: { type: integer, minimum: 1, default: 600 }
         authEnabled:
           type: boolean
           description: Whether a bearer token is configured for this API.
@@ -506,12 +625,21 @@ components:
         imageName: { type: [string, "null"] }
         vmName: { type: [string, "null"] }
         vmUUID: { type: [string, "null"] }
+        assignedJobId:
+          type: integer
+          description: Confirmed job on this VM. The outer id remains the creator job ID.
+        vmState:
+          type: string
+          enum: [provisioning, booting, registering, ready, running, activity_unknown, stopping, cleanup_failed]
         queuedAt: { type: [string, "null"], format: date-time }
         startedAt: { type: [string, "null"], format: date-time }
     ExecutorJobsResponse:
       type: object
       required: [jobs]
       properties:
+        startupComplete:
+          type: boolean
+          description: False while startup cleanup can still find VMs missing from this inventory. Older executors omit this field.
         jobs:
           type: array
           items: { $ref: "#/components/schemas/ExecutorJobDTO" }
@@ -570,12 +698,23 @@ components:
       properties:
         cancelled: { type: boolean }
         cancelledCount: { type: [integer, "null"] }
+        confirmed:
+          type: boolean
+          description: For label cancellation, false if any matching runner could not be verified. Confirmed IDs still apply.
+        error:
+          type: string
+          description: Explanation of an incomplete label cancellation.
+        cancelledAssignmentIds:
+          type: array
+          description: IDs of assigned jobs asked to stop by label cancellation. Excludes queued jobs and idle runners.
+          items: { type: integer }
+          uniqueItems: true
     DispatchSkipReason:
       type: string
-      enum: [virtual_machine_exists, already_tracked, at_capacity, label_mismatch, no_host_available]
+      enum: [virtual_machine_exists, paused, already_tracked, at_capacity, label_mismatch, no_host_available]
       description: >-
-        Why nothing was started. `virtual_machine_exists` is never overridden by `force`;
-        `already_tracked` and `at_capacity` are. `no_host_available` is router-only.
+        Why nothing was started. `force` only overrides `already_tracked` and `at_capacity`.
+        `no_host_available` is router-only.
     ExecutorDispatchRequest:
       type: object
       required: [id, labels]
@@ -599,7 +738,7 @@ components:
           description: >-
             Bypasses the already-tracked and capacity guards. Deliberately over-commits the host
             past `tart.numberOfVirtualMachines`, ignoring `cpuLimit` and `totalMemory`. Never
-            bypasses the existing-machine guard.
+            bypasses pause or the existing-machine guard.
     ExecutorDispatchResponse:
       type: object
       required: [started, jobId, hostname, forced]

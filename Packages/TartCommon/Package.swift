@@ -1,11 +1,11 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 6.4
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
 
 let package = Package(
     name: "TartCommon",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v26)],
     products: [
         .library(name: "TartCommon", targets: [
             "TartCommon"
@@ -13,7 +13,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Logging"),
-        .package(url: "https://github.com/swhitty/FlyingFox.git", .upToNextMajor(from: "0.21.0"))
+        .package(url: "https://github.com/swhitty/FlyingFox.git", .upToNextMajor(from: "0.28.0"))
     ],
     targets: [
         .target(name: "TartCommon", dependencies: [

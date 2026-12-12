@@ -1,5 +1,6 @@
 import Foundation
 @testable import RouterApp
+import Synchronization
 import TartCommon
 import XCTest
 
@@ -155,20 +156,20 @@ private extension RouterJobHandler {
 }
 
 private final class ObservationURLProtocol: URLProtocol {
-    private static let lock = NSLock()
-    private static var capturedRequests = [URLRequest]()
-    private static var statuses = [String: Int]()
-
-    static var requests: [URLRequest] { lock.withLock { capturedRequests } }
-
-    static func reset() {
-        lock.withLock {
-            capturedRequests = []
-            statuses = [:]
-        }
+    private struct State {
+        var capturedRequests = [URLRequest]()
+        var statuses = [String: Int]()
     }
 
-    static func setStatus(_ status: Int, host: String) { lock.withLock { statuses[host] = status } }
+    private static let state = Mutex(State())
+
+    static var requests: [URLRequest] { state.withLock { $0.capturedRequests } }
+
+    static func reset() {
+        state.withLock { $0 = State() }
+    }
+
+    static func setStatus(_ status: Int, host: String) { state.withLock { $0.statuses[host] = status } }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
     override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -176,9 +177,9 @@ private final class ObservationURLProtocol: URLProtocol {
     override func startLoading() {
         var captured = request
         if captured.httpBody == nil { captured.httpBody = readBodyStream() }
-        let status = Self.lock.withLock {
-            Self.capturedRequests.append(captured)
-            return Self.statuses[captured.url?.host ?? ""] ?? 200
+        let status = Self.state.withLock { state in
+            state.capturedRequests.append(captured)
+            return state.statuses[captured.url?.host ?? ""] ?? 200
         }
         guard let url = captured.url else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))

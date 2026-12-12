@@ -1,7 +1,7 @@
 .DS_Store
 .build
 .index-build
-.swiftpm
+.swiftpm/
 builds/
 DerivedData
 /.env

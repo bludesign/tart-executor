@@ -2,6 +2,7 @@ import Foundation
 @testable import GitHubData
 import GitHubDomain
 import LoggingDomain
+import Synchronization
 import XCTest
 
 final class GitHubScannerOverflowTests: XCTestCase {
@@ -264,33 +265,32 @@ private struct OverflowResponse {
 }
 
 private final class OverflowURLProtocol: URLProtocol {
-    private static let lock = NSLock()
-    private static var handler: ((URLRequest) -> OverflowResponse)?
-    private static var capturedRequests: [URLRequest] = []
+    typealias Handler = @Sendable (URLRequest) -> OverflowResponse
 
-    static var requests: [URLRequest] { lock.withLock { capturedRequests } }
+    private struct State {
+        var handler: Handler?
+        var capturedRequests = [URLRequest]()
+    }
 
-    static func install(_ response: @escaping (URLRequest) -> OverflowResponse) {
-        lock.withLock {
-            handler = response
-            capturedRequests = []
-        }
+    private static let state = Mutex(State())
+
+    static var requests: [URLRequest] { state.withLock { $0.capturedRequests } }
+
+    static func install(_ response: @escaping Handler) {
+        state.withLock { $0 = State(handler: response) }
     }
 
     static func reset() {
-        lock.withLock {
-            handler = nil
-            capturedRequests = []
-        }
+        state.withLock { $0 = State() }
     }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
     override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        let handler = Self.lock.withLock { () -> ((URLRequest) -> OverflowResponse)? in
-            Self.capturedRequests.append(request)
-            return Self.handler
+        let handler = Self.state.withLock { state in
+            state.capturedRequests.append(request)
+            return state.handler
         }
         guard let handler, let url = request.url else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))

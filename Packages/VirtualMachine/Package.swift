@@ -1,11 +1,11 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 6.4
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
 
 let package = Package(
     name: "VirtualMachine",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v26)],
     products: [
         .library(name: "VirtualMachineData", targets: [
             "VirtualMachineData"
@@ -35,7 +35,10 @@ let package = Package(
         .testTarget(name: "VirtualMachineDataTests", dependencies: [
             "VirtualMachineData",
             "VirtualMachineDomain",
+            .product(name: "GitHubDomain", package: "GitHub"),
             .product(name: "LoggingDomain", package: "Logging"),
+            .product(name: "ShellData", package: "Shell"),
+            .product(name: "ShellDomain", package: "Shell"),
             .product(name: "SSHDomain", package: "SSH")
         ])
     ]

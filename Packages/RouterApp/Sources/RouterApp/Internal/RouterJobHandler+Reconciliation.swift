@@ -25,15 +25,7 @@ extension RouterJobHandler {
 
         var runnerObservations = snapshot?.runnerJobs ?? []
 
-        var ownership: [String: [ExecutorJobDTO]]?
-        do {
-            let result = try await reconciler.executorJobs()
-            if Set(result.keys) == Set(hosts.map(\.hostname)) { ownership = result }
-        } catch {
-            // Without a complete fleet inventory an existing runner may still be booting on
-            // an unavailable host. Wait instead of creating the same job's VM elsewhere.
-            logger.error("Job Router Reconciliation Ownership Check Failed", error: error)
-        }
+        let ownership = await fleetInventory()
 
         let candidates = (snapshot?.jobs ?? []).sorted { lhs, rhs in
             (recoveryAttemptedAt[lhs.id] ?? .distantPast, lhs.createdAt, lhs.id)
@@ -52,9 +44,13 @@ extension RouterJobHandler {
             }
             guard runnerLabels.isSubset(of: Set(queued.labels)) else { continue }
             guard let ownership else { continue }
-            // Pending executor work also counts as owned: it may start after backoff even
-            // when it has no VM yet. Let that executor finish provisioning or retrying it.
-            guard !ownership.values.contains(where: { jobs in jobs.contains { $0.id == queued.id } }) else { continue }
+            // Executor demand survives displacement. A VM-only entry follows the assignment.
+            guard !ownership.values.contains(where: { runners in
+                runners.contains { runner in
+                    runner.assignedJobId == queued.id ||
+                        (runner.id == queued.id && (runner.tracksCreator || runner.assignedJobId == nil))
+                }
+            }) else { continue }
             recoveryLookups += 1
             recoveryAttemptedAt[queued.id] = Date()
             do {
@@ -63,14 +59,19 @@ extension RouterJobHandler {
                 let status = try await reconciler.job(id: queued.id, repository: queued.repository)
                 guard jobs[queued.id] == nil, completedJobs[queued.id] == nil else { continue }
                 guard status.id == queued.id, status.repository == queued.repository else { continue }
-                if status.status == "completed" {
-                    rememberCompletedJob(id: queued.id)
+                if status.status == "completed" || status.status == "in_progress" {
+                    let completed = status.status == "completed"
+                    if completed { rememberCompletedJob(id: queued.id) }
+                    if let name = status.runnerName, !name.isEmpty {
+                        await sendRunnerEvent(.init(jobId: status.id, runnerName: name, completed: completed, labels: Set(status.labels)))
+                    }
                     continue
                 }
                 guard status.status == "queued", runnerLabels.isSubset(of: Set(status.labels)) else { continue }
                 let workflowJob = WorkflowJob(
                     id: status.id, action: .queued, labels: Set(status.labels), github: status.github ?? queued.github
                 )
+                guard workflowJob.hasValidResourceLabels else { continue }
                 let payload = WebhookResponse(
                     action: .queued,
                     workflow_job: .init(id: status.id, labels: workflowJob.labels),
@@ -83,6 +84,12 @@ extension RouterJobHandler {
                     pinnedHostname: nil,
                     repository: status.repository
                 )
+                for host in hosts {
+                    guard let busy = ownership[host.hostname]?.first(where: { $0.id == job.id }),
+                          let name = busy.vmName, let assigned = busy.assignedJobId else { continue }
+                    displace(job, from: host, name: name, assignedTo: assigned, ownership: ownership)
+                    break
+                }
                 jobs[job.id] = job
                 reconciledAt[job.id] = Date()
                 logger.info("Job Router Recovered Missed Queued Job", job: job)
@@ -103,7 +110,7 @@ extension RouterJobHandler {
                 let status = try await reconciler.job(id: job.id, repository: repository)
                 guard jobs[job.id] === job else { continue }
                 if let context = status.github { runnerObservations.append(context) }
-                applyGitHubStatus(status, to: job, ownership: ownership)
+                await applyGitHubStatus(status, to: job, ownership: ownership)
             } catch {
                 logger.error("Job Router Reconciliation Status Failed", job: job, error: error)
             }
@@ -118,22 +125,16 @@ extension RouterJobHandler {
         }
     }
 
-    func rememberCompletedJob(id: Int, cancelMachines: Bool = true) {
+    func rememberCompletedJob(id: Int) {
         let now = Date()
         completedJobs = completedJobs.filter { now.timeIntervalSince($0.value) < 86_400 }
         if completedJobs.count >= 10_000, let oldest = completedJobs.min(by: { $0.value < $1.value })?.key {
             completedJobs[oldest] = nil
         }
         completedJobs[id] = now
-        reconciledCompletedJobs = reconciledCompletedJobs.filter { completedJobs[$0] != nil }
-        if cancelMachines {
-            reconciledCompletedJobs.remove(id)
-        } else {
-            reconciledCompletedJobs.insert(id)
-        }
     }
 
-    private func applyGitHubStatus(_ status: GitHubJobStatusDTO, to job: RouterPendingJob, ownership: [String: [ExecutorJobDTO]]?) {
+    func applyGitHubStatus(_ status: GitHubJobStatusDTO, to job: RouterPendingJob, ownership: Inventory?) async {
         guard status.id == job.id, status.repository == job.repository else { return }
         if let context = status.github {
             let merged = job.workflowJob.github.map { $0.merging(context) } ?? context
@@ -143,28 +144,17 @@ extension RouterJobHandler {
         }
         switch status.status {
         case "completed":
-            jobs[job.id] = nil
-            reconciledAt[job.id] = nil
-            rememberCompletedJob(id: job.id, cancelMachines: false)
-            // The VM named for this job may now be running another matching job. Repair the
-            // bookkeeping without cancelling runners by their original job ID or labels.
+            finishJob(id: job.id)
+            await completeRunner(
+                jobId: job.id, runnerName: status.runnerName ?? job.confirmedRunnerName,
+                known: true, inventory: ownership, borrowed: job.borrowedRunner
+            )
             logger.info("Job Router Reconciled Completed Job", job: job)
         case "in_progress":
-            job.workflowJob = WorkflowJob(id: job.id, action: .inProgress, labels: job.workflowJob.labels, github: job.workflowJob.github)
-            if let runnerName = status.runnerName,
-               let host = hosts.first(where: { host in
-                   ownership?[host.hostname]?.contains { $0.vmName == runnerName } == true
-               }) {
-                job.sentToHost = host
-                // GitHub can assign a VM to another compatible job. Free the queued job's
-                // attribution so it can get a replacement instead of waiting for this run.
-                if let creatorID = ownership?[host.hostname]?.first(where: { $0.vmName == runnerName })?.id,
-                   creatorID != job.id, let donor = jobs[creatorID], donor.sentToHost === host,
-                   donor.workflowJob.action == .queued {
-                    donor.sentToHost = nil
-                }
-            } else {
-                adoptHostAttribution(for: job)
+            let labels = status.labels.isEmpty ? job.workflowJob.labels : Set(status.labels)
+            job.workflowJob = WorkflowJob(id: job.id, action: .inProgress, labels: labels, github: job.workflowJob.github)
+            if let runnerName = status.runnerName, !runnerName.isEmpty {
+                await confirmAssignment(job, runnerName: runnerName, ownership: ownership)
             }
         default:
             break

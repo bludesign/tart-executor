@@ -1,4 +1,4 @@
-public protocol Shell {
+public protocol Shell: Sendable {
     func runExecutable(
         atPath executablePath: String,
         withArguments arguments: [String]

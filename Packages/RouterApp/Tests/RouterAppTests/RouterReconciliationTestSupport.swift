@@ -1,6 +1,7 @@
 import Foundation
 import LoggingDomain
 @testable import RouterApp
+import Synchronization
 import TartCommon
 import XCTest
 
@@ -59,9 +60,18 @@ actor ReconciliationGate {
 
     init(arrival: XCTestExpectation) { self.arrival = arrival }
 
+    /// Hold the first reply after the executor has accepted the job, without blocking URLSession.
+    nonisolated func delayedAdmission(in session: URLSession) -> RouterJobHandler.AdmissionRequest {
+        { request in
+            let (_, response) = try await session.data(for: request)
+            await self.wait()
+            return response
+        }
+    }
+
     func wait() async {
+        guard !released, continuation == nil else { return }
         arrival.fulfill()
-        guard !released else { return }
         await withCheckedContinuation { continuation = $0 }
     }
 
@@ -82,32 +92,35 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
         let hostname: String
         let path: String
         let body: Data
+        let authorization: String?
     }
 
-    private static let lock = NSLock()
-    private static var capturedRequests = [CapturedRequest]()
-    private static var sendGate: ReconciliationGate?
-    private static var activeMachines = 0
-    private static var cpuUsed = 0
-    private static var memoryUsed = 0
-    private static var hostStatuses = [String: TartHostStatus]()
+    private struct State {
+        var capturedRequests = [CapturedRequest]()
+        var activeMachines = 0
+        var cpuUsed = 0
+        var memoryUsed = 0
+        var hostStatuses = [String: TartHostStatus]()
+        var replies = [String: Int]()
+        var cancelledAssignments: [Int]?
+    }
 
-    static var requests: [CapturedRequest] { lock.withLock { capturedRequests } }
+    private static let state = Mutex(State())
+
+    static var requests: [CapturedRequest] { state.withLock { $0.capturedRequests } }
 
     static func reset() {
-        lock.withLock {
-            capturedRequests = []
-            sendGate = nil
-            activeMachines = 0
-            cpuUsed = 0
-            memoryUsed = 0
-            hostStatuses = [:]
-        }
+        state.withLock { $0 = State() }
     }
 
-    static func setSendGate(_ gate: ReconciliationGate) { lock.withLock { sendGate = gate } }
+    static func setCancelledAssignments(_ ids: [Int]) { state.withLock { $0.cancelledAssignments = ids } }
     static func setStatus(_ status: TartHostStatus, hostname: String) {
-        lock.withLock { hostStatuses[hostname] = status }
+        state.withLock { $0.hostStatuses[hostname] = status }
+    }
+
+    /// Use zero for a connection loss after the executor accepted the request.
+    static func setReply(_ status: Int, hostname: String, path: String = "/router") {
+        state.withLock { $0.replies[hostname + path] = status }
     }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
@@ -115,33 +128,28 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     override func startLoading() {
         let body = request.httpBody ?? readBodyStream()
-        let gate = Self.lock.withLock { () -> ReconciliationGate? in
+        Self.state.withLock { state in
             let hostname = request.url?.host ?? ""
-            Self.capturedRequests.append(.init(hostname: hostname, path: request.url?.path ?? "", body: body))
-            guard request.url?.path == "/router" else { return nil }
+            state.capturedRequests.append(.init(
+                hostname: hostname, path: request.url?.path ?? "", body: body,
+                authorization: request.value(forHTTPHeaderField: "Authorization")
+            ))
+            guard request.url?.path == "/router" else { return }
+            if let code = state.replies[hostname + "/router"], code >= 400 { return }
             if let payload = try? JSONDecoder().decode(WebhookResponse.self, from: body) {
                 let job = WorkflowJob(id: payload.workflow_job.id, action: .queued, labels: payload.workflow_job.labels)
-                if var status = Self.hostStatuses[hostname] {
+                if var status = state.hostStatuses[hostname] {
                     status.activeVirtualMachines += 1
                     status.reserve(.init(cpu: job.cpu, memory: job.memory))
-                    Self.hostStatuses[hostname] = status
+                    state.hostStatuses[hostname] = status
                 } else {
-                    Self.activeMachines += 1
-                    Self.cpuUsed += job.cpu ?? 0
-                    Self.memoryUsed += job.memory ?? 0
+                    state.activeMachines += 1
+                    state.cpuUsed += job.cpu ?? 0
+                    state.memoryUsed += job.memory ?? 0
                 }
             }
-            defer { Self.sendGate = nil }
-            return Self.sendGate
         }
-        if let gate {
-            Task {
-                await gate.wait()
-                respond()
-            }
-        } else {
-            respond()
-        }
+        respond()
     }
 
     private func readBodyStream() -> Data {
@@ -160,13 +168,18 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     private func respond() {
         guard let url = request.url else { return }
+        let code = Self.state.withLock { $0.replies[(url.host ?? "") + url.path] ?? 200 }
+        if code == 0 {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
         let data: Data
         if url.path == "/status" {
-            let status = Self.lock.withLock {
-                Self.hostStatuses[url.host ?? ""] ?? TartHostStatus(
+            let status = Self.state.withLock { state in
+                state.hostStatuses[url.host ?? ""] ?? TartHostStatus(
                     inProgressJobs: 0, pendingJobs: 0, startedPendingJobs: 0,
-                    activeVirtualMachines: Self.activeMachines, virtualMachineLimit: 2,
-                    cpuLimit: 10, cpuUsed: Self.cpuUsed, totalMemory: 28_672, memoryUsed: Self.memoryUsed
+                    activeVirtualMachines: state.activeMachines, virtualMachineLimit: 2,
+                    cpuLimit: 10, cpuUsed: state.cpuUsed, totalMemory: 28_672, memoryUsed: state.memoryUsed
                 )
             }
             do {
@@ -175,11 +188,20 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
                 client?.urlProtocol(self, didFailWithError: error)
                 return
             }
+        } else if url.path.hasSuffix("/retire") {
+            data = Data(#"{"accepted":true}"#.utf8)
+        } else if url.path == "/api/v1/jobs/cancel", let ids = Self.state.withLock({ $0.cancelledAssignments }) {
+            let response = CancelResponse(
+                cancelled: !ids.isEmpty, cancelledAssignmentIds: ids, confirmed: code == 409 ? false : nil
+            )
+            data = (try? JSONEncoder.api.encode(response)) ?? Data()
+        } else if url.path.hasSuffix("/cancel") {
+            data = Data(#"{"cancelled":true}"#.utf8)
         } else {
             data = Data()
         }
         let response = HTTPURLResponse(
-            url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+            url: url, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)

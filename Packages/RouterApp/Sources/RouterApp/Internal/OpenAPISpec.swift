@@ -20,7 +20,7 @@ info:
     `reconciliation.executorApiToken` in the router YAML. Upgrade the router and executors
     together and grant their GitHub App `Actions: read`. The router uses executor APIs for fresh
     queued-job discovery and exact status checks; missing scan results or failed lookups never
-    imply completion. Confirmed completion removes tracking without cancelling VMs. The
+    imply completion. Confirmed completion removes tracking and requests retirement of the exact runner. The
     executor API token is configuration-only and is never returned by this API.
   version: 0.25.0
 servers:
@@ -98,9 +98,10 @@ paths:
       tags: [Jobs]
       summary: Cancel a single job by id
       description: >-
-        Drops the job from the router queue. If it was already dispatched to a host, also cancels
-        it on that host. Note that executor cancellation is label-granular, so a job sharing an
-        identical label set with siblings on the same host may cancel them too.
+        Suspends dispatch, checks executor inventory and cancels the specific job on its
+        executor when necessary. Jobs sharing the same labels are unaffected.
+        After a lost reply, a retry can confirm removal of the previously targeted runner
+        using a complete fleet inventory.
       parameters:
         - $ref: "#/components/parameters/JobId"
       responses:
@@ -115,6 +116,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CancelResponse" }
+        "502":
+          description: Cancellation could not be confirmed. Dispatch is suspended. Retry the cancellation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
   /jobs/cancel:
     post:
       tags: [Jobs]
@@ -132,6 +138,11 @@ paths:
               schema: { $ref: "#/components/schemas/CancelResponse" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "502":
+          description: Matching queued jobs and confirmed cancellations were removed. Unconfirmed running jobs remain suspended for a retry.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
   /jobs/dispatch:
     post:
       tags: [Jobs]
@@ -139,7 +150,8 @@ paths:
       description: >-
         Queues a GitHub Actions job the router never received a webhook for, or received and
         lost, and places it exactly like a webhook-delivered job: by executor priority, honouring
-        each host's capacity and CPU/memory limits.
+        each host's capacity and CPU/memory limits. Paused hosts are excluded even
+        when using `force`. Jobs pinned to a paused host stay queued until it resumes.
 
 
         Unlike the webhook path, this reports when nothing could take the job
@@ -152,8 +164,8 @@ paths:
       responses:
         "200":
           description: >-
-            The job was placed on an executor (`started: true`), or it was accepted and queued
-            but no executor had capacity (`started: false`, `reason: no_host_available`).
+            The job was placed (`started: true`), queued for capacity (`reason: no_host_available`)
+            or held pending an ownership check (`reason: uncertain`). Force cannot override an uncertain delivery.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RouterDispatchResponse" }
@@ -165,15 +177,18 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
         "409":
-          description: The router already tracks this job. Pass `force` to place it again.
+          description: The router already tracks this job. Force cannot override active delivery or cancellation.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RouterDispatchResponse" }
         "422":
-          description: The labels do not contain the router's configured labels.
+          description: Configured labels are missing or resource overrides are invalid.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/RouterDispatchResponse" }
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/RouterDispatchResponse" }
+                  - { $ref: "#/components/schemas/ErrorResponse" }
   /hosts:
     get:
       tags: [Hosts]
@@ -262,6 +277,9 @@ components:
         [inProgressJobs, pendingJobs, startedPendingJobs, activeVirtualMachines,
          virtualMachineLimit, cpuLimit, cpuUsed, totalMemory, memoryUsed]
       properties:
+        paused:
+          type: boolean
+          description: True when the executor blocks new VM starts. Older executors omit this field.
         inProgressJobs: { type: integer }
         pendingJobs: { type: integer }
         startedPendingJobs: { type: integer }
@@ -291,8 +309,12 @@ components:
         pendingJobs: { type: integer }
         pendingJobsUnsent: { type: integer }
         pendingJobsQueued: { type: integer }
-        availableVirtualMachines: { type: integer }
-        availableHosts: { type: integer }
+        availableVirtualMachines:
+          type: integer
+          description: Remaining VM capacity on reachable, unpaused executors.
+        availableHosts:
+          type: integer
+          description: Number of reachable, unpaused executors.
     RouterHostConfigDTO:
       type: object
       required: [hostname, url, priority]
@@ -336,6 +358,12 @@ components:
         sentToHost:
           type: [string, "null"]
           description: Hostname of the executor this job was dispatched to, if any.
+        uncertainHost:
+          type: string
+          description: Host awaiting inventory confirmation after an ambiguous delivery.
+        cancellationRequested:
+          type: boolean
+          description: Dispatch is suspended while cancellation awaits confirmation.
         receivedAt: { type: string, format: date-time }
         sentAt: { type: [string, "null"], format: date-time }
         repository:
@@ -387,7 +415,7 @@ components:
         cancelledCount: { type: [integer, "null"] }
     DispatchSkipReason:
       type: string
-      enum: [virtual_machine_exists, already_tracked, at_capacity, label_mismatch, no_host_available]
+      enum: [virtual_machine_exists, already_tracked, at_capacity, label_mismatch, no_host_available, uncertain]
       description: Why nothing was started.
     RouterDispatchRequest:
       type: object
@@ -418,10 +446,10 @@ components:
         force:
           type: [boolean, "null"]
           description: >-
-            Re-places a job the router already tracks, clearing its host attribution. Only set
-            this once you have confirmed no executor holds a virtual machine for this job id —
-            the executors' duplicate guards are per-host and cannot see each other, so forcing a
-            job that is genuinely running elsewhere can start a second machine for it.
+            Re-places a tracked job and permits a previously cancelled job to run again.
+            Requires the executor API token when configured. Pause, capacity, cleanup and
+            pending cancellation or delivery checks still apply. The router checks the complete
+            fleet inventory on the pass that sends the request, including after a pause.
     RouterDispatchResponse:
       type: object
       required: [started, jobId, forced]

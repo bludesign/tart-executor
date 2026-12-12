@@ -1,4 +1,4 @@
-public enum GitHubRunnerScope: String, CaseIterable, Decodable {
+public enum GitHubRunnerScope: String, CaseIterable, Decodable, Sendable {
     case organization
     case repo
 }

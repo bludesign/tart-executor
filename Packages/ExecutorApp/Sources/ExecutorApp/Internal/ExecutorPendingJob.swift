@@ -3,13 +3,19 @@ import TartCommon
 
 final class ExecutorPendingJob: Identifiable {
     let workflowJob: WorkflowJob
-    let imageName: String
+    let plan: ExecutorJobPlan
     let netBridgedAdapter: String?
-    let isInsecure: Bool
     let isHeadless: Bool
-    let cpu: Int?
-    let memory: Int?
-    var didStart = false
+
+    var imageName: String { plan.imageName }
+    var isInsecure: Bool { plan.isInsecure }
+    var cpu: Int? { plan.cpu }
+    var memory: Int? { plan.memory }
+
+    // A handoff transfers this exact allocation. A failed VM cannot leave a boolean set forever.
+    var reservation: UUID?
+    var needsStatusCheck = false
+    var didStart: Bool { reservation != nil }
     let queuedAt = Date()
 
     var id: Int {
@@ -22,19 +28,13 @@ final class ExecutorPendingJob: Identifiable {
 
     init(
         workflowJob: WorkflowJob,
-        imageName: String,
+        plan: ExecutorJobPlan,
         netBridgedAdapter: String?,
-        isInsecure: Bool,
-        isHeadless: Bool,
-        cpu: Int?,
-        memory: Int?
+        isHeadless: Bool
     ) {
         self.workflowJob = workflowJob
-        self.imageName = imageName
+        self.plan = plan
         self.netBridgedAdapter = netBridgedAdapter
-        self.isInsecure = isInsecure
         self.isHeadless = isHeadless
-        self.cpu = cpu
-        self.memory = memory
     }
 }

@@ -8,7 +8,8 @@ import TartCommon
 enum ExecutorDispatchOutcome: Sendable {
     case started(vmName: String)
     case skippedVirtualMachineExists(vmName: String)
-    case skippedAlreadyTracked(state: ExecutorJobState)
+    case skippedPaused
+    case skippedAlreadyTracked(state: ExecutorJobState?)
     case skippedAtCapacity(active: Int, limit: Int)
     case skippedInsufficientResources(cpuUsed: Int, cpuLimit: Int, memoryUsed: Int, memoryLimit: Int)
 }
@@ -19,7 +20,10 @@ extension ExecutorJobHandler {
     /// `start` makes to `activeJobs` must not be separated by a suspension point, or two
     /// concurrent dispatches for one job could both pass the check.
     func dispatch(pendingJob: ExecutorPendingJob, force: Bool) -> ExecutorDispatchOutcome {
-        if let existingJob = activeJobs.values.first(where: { $0.jobId == pendingJob.id }) {
+        let reservation = pendingJobs[pendingJob.id]?.reservation
+        if let existingJob = activeJobs.first(where: { uuid, vm in
+            uuid == reservation || vm.jobId == pendingJob.id || vm.assignedJobId == pendingJob.id
+        })?.value {
             // Force never gets past this. A second machine for a job GitHub will only ever hand
             // to one runner leaves the other idling until the label reaper finds it.
             logger.info("Job Dispatch Skipped Virtual Machine Exists", pendingJob: pendingJob, [
@@ -28,7 +32,9 @@ extension ExecutorJobHandler {
             return .skippedVirtualMachineExists(vmName: existingJob.vmName)
         }
 
+        guard !paused else { return .skippedPaused }
         if !force {
+            if isTerminal(pendingJob.id) { return .skippedAlreadyTracked(state: nil) }
             if inProgressJobs[pendingJob.id] != nil {
                 logger.info("Job Dispatch Skipped Already Tracked", pendingJob: pendingJob, [
                     LogParameterKey.state: ExecutorJobState.inProgress.rawValue
@@ -76,6 +82,8 @@ extension ExecutorJobHandler {
         // Track it as pending so the webhooks that follow behave: a real "queued" delivery is
         // deduped instead of starting a second machine, and "completed" finds an entry to remove
         // so the idle-machine reaper runs.
+        terminalJobs[pendingJob.id] = nil
+        inProgressJobs[pendingJob.id] = nil
         pendingJobs[pendingJob.id] = pendingJob
         logger.info("Job Dispatch Starting", pendingJob: pendingJob, [
             LogParameterKey.forced: "\(force)"

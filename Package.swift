@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
@@ -6,7 +6,7 @@ import PackageDescription
 let package = Package(
     name: "tart",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v26)
     ],
     products: [
         .executable(name: "tart-router", targets: ["TartRouter"]),
@@ -16,7 +16,7 @@ let package = Package(
         .package(path: "Packages/EnvironmentSettings"),
         .package(path: "Packages/RouterApp"),
         .package(path: "Packages/ExecutorApp"),
-        .package(url: "https://github.com/SimplyDanny/SwiftLintPlugins", from: "0.0.0")
+        .package(url: "https://github.com/SimplyDanny/SwiftLintPlugins", exact: "0.65.1")
     ],
     targets: [
         .executableTarget(

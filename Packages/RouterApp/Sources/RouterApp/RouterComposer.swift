@@ -4,12 +4,12 @@ import LoggingData
 import LoggingDomain
 import TartCommon
 
-public final class RouterComposer {
-    private let environment: RouterEnvironment
+public final class RouterComposer: Sendable {
+    private let port: Int
     private let server: RouterServer
 
     public init(environment: RouterEnvironment) {
-        self.environment = environment
+        port = environment.port
 
         let hosts: [TartHost] = environment.hosts.map { tartHost in
                 .init(
@@ -36,7 +36,7 @@ public final class RouterComposer {
     }
 
     public func run() async throws {
-        try await server.run(port: environment.port)
+        try await server.run(port: port)
     }
 }
 

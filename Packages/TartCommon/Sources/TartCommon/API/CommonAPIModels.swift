@@ -37,12 +37,49 @@ public struct CancelJobsRequest: Codable {
 }
 
 /// Response for the management API cancel endpoints.
-public struct CancelResponse: Codable {
+public struct CancelResponse: Codable, Sendable {
     public let cancelled: Bool
     public let cancelledCount: Int?
 
-    public init(cancelled: Bool, cancelledCount: Int? = nil) {
+    /// Exact assignments stopped during label cancellation, excluding idle VMs and queued demand.
+    public let cancelledAssignmentIds: [Int]?
+    /// False when some matching runners could not be verified. Older executors omit this field.
+    public let confirmed: Bool?
+    public let error: String?
+
+    public init(
+        cancelled: Bool, cancelledCount: Int? = nil, cancelledAssignmentIds: [Int]? = nil,
+        confirmed: Bool? = nil, error: String? = nil
+    ) {
         self.cancelled = cancelled
         self.cancelledCount = cancelledCount
+        self.cancelledAssignmentIds = cancelledAssignmentIds
+        self.confirmed = confirmed
+        self.error = error
+    }
+}
+
+/// Sent by the router for a specific executor allocation after its creator job finishes.
+public struct RetireRunnerRequest: Codable, Sendable {
+    public let vmName: String
+
+    public init(vmName: String) {
+        self.vmName = vmName
+    }
+}
+
+/// A lifecycle event from a webhook or an exact GitHub lookup, independent of display enrichment.
+public struct RunnerEvent: Codable, Sendable {
+    public let jobId: Int
+    public let runnerName: String
+    public let completed: Bool
+    /// The assigned job can require only a subset of the registered runner's labels.
+    public let labels: Set<String>?
+
+    public init(jobId: Int, runnerName: String, completed: Bool, labels: Set<String>? = nil) {
+        self.jobId = jobId
+        self.runnerName = runnerName
+        self.completed = completed
+        self.labels = labels
     }
 }

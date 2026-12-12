@@ -24,6 +24,9 @@ public final class Environment: TartHomeProvider,
     public let runnerGroup: String
     public let homeFolderUrl: URL?
     public let numberOfMachines: Int
+    public let provisioningTimeoutSeconds: Int
+    public let startupTimeoutSeconds: Int
+    public let idleTimeoutSeconds: Int
     public let netBridgedAdapter: String?
     public let isHeadless: Bool
     public let isInsecure: Bool
@@ -56,8 +59,18 @@ public final class Environment: TartHomeProvider,
         runnerScope = environmentYaml.github.runnerScope
         runnerLabels = environmentYaml.runner.labels
         runnerGroup = environmentYaml.runner.group ?? ""
-        homeFolderUrl = environmentYaml.tart.homeFolder.map { URL(fileURLWithPath: $0) }
+        homeFolderUrl = environmentYaml.tart.homeFolder.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
         numberOfMachines = environmentYaml.tart.numberOfVirtualMachines ?? 1
+        provisioningTimeoutSeconds = environmentYaml.tart.provisioningTimeoutSeconds ?? 1_800
+        startupTimeoutSeconds = environmentYaml.tart.startupTimeoutSeconds ?? 300
+        idleTimeoutSeconds = environmentYaml.tart.idleTimeoutSeconds ?? 600
+        guard [provisioningTimeoutSeconds, startupTimeoutSeconds, idleTimeoutSeconds, numberOfMachines,
+               environmentYaml.tart.defaultCpu ?? 1, environmentYaml.tart.defaultMemory ?? 1].allSatisfy({ $0 > 0 }),
+              cpuLimit >= 0, totalMemory >= 0 else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: [], debugDescription: "Invalid executor capacity, VM configuration or timeout"
+            ))
+        }
         netBridgedAdapter = environmentYaml.tart.netBridgedAdapter
         isHeadless = environmentYaml.tart.isHeadless ?? false
         isInsecure = environmentYaml.tart.isInsecure ?? false

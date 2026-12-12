@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WorkflowJob: Codable, Identifiable, Hashable {
+public struct WorkflowJob: Codable, Identifiable, Hashable, Sendable {
     public let id: Int
     public let action: WorkflowAction
     public let labels: Set<String>
@@ -28,6 +28,14 @@ public struct WorkflowJob: Codable, Identifiable, Hashable {
         intValue(forLabel: "minMemory")
     }
 
+    /// Absent overrides use host or image defaults. A malformed or ambiguous override must
+    /// never be interpreted differently by two processes with different Set iteration order.
+    public var hasValidResourceLabels: Bool {
+        ["cpu", "memory", "minCpu", "minMemory"].allSatisfy { key in
+            !labels.contains { $0.hasPrefix(key + ":") } || intValue(forLabel: key) != nil
+        }
+    }
+
     public init(id: Int, action: WorkflowAction, labels: Set<String>, github: GitHubJobContext? = nil) {
         self.id = id
         self.action = action
@@ -40,10 +48,11 @@ public struct WorkflowJob: Codable, Identifiable, Hashable {
     }
 
     private func intValue(forLabel label: String) -> Int? {
-        guard let memoryArray = labels.first(where: { $0.starts(with: "\(label):") })?.components(separatedBy: ":"), memoryArray.count == 2 else {
-            return nil
-        }
-        return memoryArray.last.flatMap { Int($0) }
+        let prefix = label + ":"
+        let matches = labels.filter { $0.hasPrefix(prefix) }
+        guard matches.count == 1, let raw = matches.first?.dropFirst(prefix.count),
+              raw.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Int(raw), value > 0 else { return nil }
+        return value
     }
 }
 
@@ -99,14 +108,13 @@ public struct WebhookResponse: Codable {
     public let action: WorkflowAction
     public let workflow_job: WorkflowJobResponse
     public let repository: RepositoryResponse?
+    /// Honored only on an authorized router delivery, never on a GitHub webhook.
+    public let force: Bool?
 
     public var jobContext: GitHubJobContext {
         func date(_ value: String?) -> Date? {
             guard let value else { return nil }
-            let formatter = ISO8601DateFormatter()
-            if let date = formatter.date(from: value) { return date }
-            formatter.formatOptions.insert(.withFractionalSeconds)
-            return formatter.date(from: value)
+            return try? Date.ISO8601FormatStyle().parse(value)
         }
         let job = workflow_job
         let context = GitHubJobContext(
@@ -120,9 +128,10 @@ public struct WebhookResponse: Codable {
         return job.github.map { $0.merging(context) } ?? context
     }
 
-    public init(action: WorkflowAction, workflow_job: WorkflowJobResponse, repository: RepositoryResponse? = nil) {
+    public init(action: WorkflowAction, workflow_job: WorkflowJobResponse, repository: RepositoryResponse? = nil, force: Bool? = nil) {
         self.action = action
         self.workflow_job = workflow_job
         self.repository = repository
+        self.force = force
     }
 }

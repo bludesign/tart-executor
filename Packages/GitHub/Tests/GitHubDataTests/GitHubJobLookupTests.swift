@@ -1,7 +1,6 @@
 import Foundation
 @testable import GitHubData
 import GitHubDomain
-import LoggingDomain
 import XCTest
 
 final class GitHubJobLookupTests: XCTestCase {
@@ -219,22 +218,6 @@ final class GitHubJobLookupTests: XCTestCase {
         XCTAssertEqual(JobURLProtocol.requests.count, 1)
     }
 
-    private func makeScanner(
-        client: LookupGitHubClient = LookupGitHubClient(),
-        scanConfiguration: GitHubScanConfiguration = .default
-    ) -> GitHubActionsScanner {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [JobURLProtocol.self]
-        return GitHubActionsScanner(
-            client: client,
-            credentialsStore: LookupCredentials(),
-            runnerScope: .organization,
-            configuration: scanConfiguration,
-            logger: LookupLogger(),
-            session: URLSession(configuration: configuration)
-        )
-    }
-
     private func jobJSON(id: Int = 42, status: String, runnerName: String?) -> String {
         let runner = runnerName.map { "\"\($0)\"" } ?? "null"
         return """
@@ -250,89 +233,4 @@ final class GitHubJobLookupTests: XCTestCase {
     private var runJSON: String {
         #"{"id":7,"html_url":"https://github.com/owner/repository/actions/runs/7","display_title":"Build feature","run_number":10,"event":"push","actor":{"login":"octocat"}}"#
     }
-}
-
-private final class LookupGitHubClient: GitHubClient {
-    var tokenCalls = 0
-
-    func getAppAccessToken(runnerScope _: GitHubRunnerScope) async throws -> GitHubAppAccessToken {
-        tokenCalls += 1
-        return GitHubAppAccessToken("installation-token")
-    }
-
-    func getRunnerRegistrationToken(
-        with _: GitHubAppAccessToken,
-        runnerScope _: GitHubRunnerScope
-    ) async throws -> GitHubRunnerRegistrationToken {
-        throw GitHubJobLookupError.unsupported
-    }
-
-    func getRunnerDownloadURL(with _: GitHubAppAccessToken, runnerScope _: GitHubRunnerScope) async throws -> URL {
-        throw GitHubJobLookupError.unsupported
-    }
-}
-
-private final class LookupCredentials: GitHubCredentialsStore {
-    let organizationName: String? = "owner"
-    let repositoryName: String? = nil
-    let ownerName: String? = nil
-    let appId: String? = nil
-    let privateKey: Data? = nil
-}
-
-private final class LookupLogger: Logger {
-    func info(_: String, parameters _: [String: String]?) {}
-    func error(_: String, parameters _: [String: String]?) {}
-}
-
-private final class JobURLProtocol: URLProtocol {
-    private struct StubResponse {
-        let status: Int
-        let body: String
-        let headers: [String: String]
-    }
-
-    private static let lock = NSLock()
-    private static var responses = [StubResponse]()
-    private static var capturedRequests = [URLRequest]()
-
-    static var requests: [URLRequest] {
-        lock.withLock { capturedRequests }
-    }
-
-    static func reset() {
-        lock.withLock {
-            responses = []
-            capturedRequests = []
-        }
-    }
-
-    static func enqueue(status: Int, body: String, headers: [String: String] = [:]) {
-        lock.withLock { responses.append(StubResponse(status: status, body: body, headers: headers)) }
-    }
-
-    override static func canInit(with _: URLRequest) -> Bool { true }
-    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        let response = Self.lock.withLock { () -> StubResponse? in
-            Self.capturedRequests.append(request)
-            return Self.responses.isEmpty ? nil : Self.responses.removeFirst()
-        }
-        guard let response, let url = request.url else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        let httpResponse = HTTPURLResponse(
-            url: url,
-            statusCode: response.status,
-            httpVersion: nil,
-            headerFields: ["Content-Type": "application/json", "ETag": "lookup-response"].merging(response.headers) { _, new in new }
-        )!
-        client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(response.body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
 }

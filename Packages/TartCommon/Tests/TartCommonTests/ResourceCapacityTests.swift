@@ -3,6 +3,20 @@ import Foundation
 import XCTest
 
 final class ResourceCapacityTests: XCTestCase {
+    func testResourceLabelsRequireOnePositiveIntegerPerOverride() {
+        func valid(_ labels: Set<String>) -> Bool {
+            WorkflowJob(id: 1, action: .queued, labels: labels).hasValidResourceLabels
+        }
+        XCTAssertTrue(valid(["image"]))
+        XCTAssertTrue(valid(["image", "cpu:2", "memory:4096", "minCpu:4", "minMemory:8192"]))
+        for key in ["cpu", "memory", "minCpu", "minMemory"] {
+            for value in ["", "0", "-1", "2.5", "four", "+4", "2 ", String(Int.max) + "0"] {
+                XCTAssertFalse(valid([key + ":" + value]))
+            }
+            XCTAssertFalse(valid([key + ":1", key + ":2"]))
+        }
+    }
+
     func testMixedSizeJobsFitWithinAggregateCapacity() {
         var status = makeStatus()
         let large = ResourceRequirements(cpu: 7, memory: 24_576)
@@ -57,6 +71,20 @@ final class ResourceCapacityTests: XCTestCase {
 
         XCTAssertNil(status.defaultCpu)
         XCTAssertNil(status.defaultMemory)
+        XCTAssertNil(status.paused)
+    }
+
+    func testOldAndNewExecutorStatusesDecodeForTheRouterAndDashboard() throws {
+        for paused in [nil, false, true] as [Bool?] {
+            let status = ExecutorStatusResponse(
+                hostname: "executor", inProgressJobs: 1, pendingJobs: 0, startedPendingJobs: 0,
+                activeVirtualMachines: 1, virtualMachineLimit: 2, cpuLimit: 10, cpuUsed: 2,
+                totalMemory: 28_672, memoryUsed: 4_096, paused: paused
+            )
+            let data = try JSONEncoder.api.encode(status)
+            XCTAssertEqual(try JSONDecoder.api.decode(ExecutorStatusResponse.self, from: data).paused, paused)
+            XCTAssertEqual(try JSONDecoder().decode(TartHostStatus.self, from: data).paused, paused)
+        }
     }
 
     private func makeStatus() -> TartHostStatus {

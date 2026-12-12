@@ -95,6 +95,7 @@ actor RouterGitHubReconciler: RouterGitHubReconciling {
                         throw SourceError.httpStatus(response.statusCode)
                     }
                     let result = try JSONDecoder.api.decode(ExecutorJobsResponse.self, from: data)
+                    guard result.startupComplete != false else { throw SourceError.startupPending(host.hostname) }
                     return (host.hostname, result.jobs)
                 }
             }
@@ -162,6 +163,7 @@ private extension RouterGitHubReconciler {
         case httpStatus(Int)
         case staleSnapshot
         case mismatchedJob
+        case startupPending(String)
         case deadlineExceeded
 
         var errorDescription: String? {
@@ -176,6 +178,8 @@ private extension RouterGitHubReconciler {
                 return "Executor returned a stale GitHub snapshot"
             case .mismatchedJob:
                 return "Executor returned a different GitHub job or repository"
+            case let .startupPending(host):
+                return "Executor \(host) is still completing startup cleanup"
             case .deadlineExceeded:
                 return "GitHub reconciliation source requests exceeded their time budget"
             }

@@ -10,12 +10,13 @@ extension GitHubActionsScanner {
         var cacheUpdate: CachedResponse?
         var rateLimit: RateLimit?
         var warning: String?
+        var throttled = false
         var tokenRejected = false
     }
 
     /// Issues a conditional GET and decodes it. A `304` re-decodes the cached body and costs
     /// nothing against the primary rate limit.
-    nonisolated func fetch<T: Decodable & Sendable>(
+    func fetch<T: Decodable & Sendable>(
         _ type: T.Type,
         url: URL,
         token: String,
@@ -23,6 +24,12 @@ extension GitHubActionsScanner {
         timeout: TimeInterval = Constants.requestTimeout
     ) async -> FetchOutcome<T> {
         var outcome = FetchOutcome<T>()
+        // Recheck here after any suspension for a token, a display slot or an earlier page.
+        if let warning = cooldown.warning {
+            outcome.throttled = true
+            outcome.warning = warning
+            return outcome
+        }
         let cached = cache[url.absoluteString]
 
         var request = URLRequest(url: url, timeoutInterval: timeout)
@@ -50,7 +57,12 @@ extension GitHubActionsScanner {
             return outcome
         }
 
-        outcome.rateLimit = rateLimit(from: response)
+        let limit = rateLimit(from: response)
+        outcome.rateLimit = limit
+        if let warning = cooldown.record(response, body: data, limit: limit) {
+            outcome.throttled = true
+            outcome.warning = warning
+        }
 
         switch response.statusCode {
         case 304:
@@ -73,7 +85,9 @@ extension GitHubActionsScanner {
             outcome.warning = "GitHub rejected the installation token. It will be renewed on the next scan."
             return outcome
         case 403, 429:
-            outcome.warning = deniedWarning(response: response, data: data, path: url.path)
+            if !outcome.throttled {
+                outcome.warning = deniedWarning(data: data, path: url.path)
+            }
             return outcome
         default:
             logger.error("GitHub Scan Request Failed", parameters: [
@@ -85,14 +99,7 @@ extension GitHubActionsScanner {
         }
     }
 
-    /// Separates the two very different causes of a 403 on an Actions endpoint: a spent rate
-    /// limit, or a GitHub App that was never granted `Actions: read`.
-    nonisolated func deniedWarning(response: HTTPURLResponse, data: Data, path: String) -> String {
-        let remaining = Int(response.value(forHTTPHeaderField: "x-ratelimit-remaining") ?? "")
-        if response.statusCode == 429 || remaining == 0 {
-            let retryAfter = response.value(forHTTPHeaderField: "retry-after").map { " Retry after \($0)s." } ?? ""
-            return "GitHub rate limit reached.\(retryAfter)"
-        }
+    private func deniedWarning(data: Data, path: String) -> String {
         let body = String(data: data, encoding: .utf8) ?? ""
         if body.contains("Resource not accessible by integration") {
             return "The GitHub App is missing the 'Actions: read' permission; approve the permission update on the organization installation."
@@ -102,8 +109,8 @@ extension GitHubActionsScanner {
 
     nonisolated func rateLimit(from response: HTTPURLResponse) -> RateLimit {
         let remaining = Int(response.value(forHTTPHeaderField: "x-ratelimit-remaining") ?? "")
-        let reset = Double(response.value(forHTTPHeaderField: "x-ratelimit-reset") ?? "")
-            .map(Date.init(timeIntervalSince1970:))
+        let reset = UInt32(response.value(forHTTPHeaderField: "x-ratelimit-reset") ?? "")
+            .map { Date(timeIntervalSince1970: TimeInterval($0)) }
         return RateLimit(remaining: remaining, resetAt: reset)
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// A single job as tracked by the router.
-public struct RouterJobDTO: Codable {
+public struct RouterJobDTO: Codable, Sendable {
     public let id: Int
     public let action: WorkflowAction
     public let labels: [String]
@@ -12,7 +12,13 @@ public struct RouterJobDTO: Codable {
     public let repository: String?
     public let github: GitHubJobContext?
 
-    public init(id: Int, action: WorkflowAction, labels: [String], sentToHost: String?, receivedAt: Date, sentAt: Date?, repository: String? = nil, github: GitHubJobContext? = nil) {
+    public let uncertainHost: String?
+    public let cancellationRequested: Bool?
+
+    public init(
+        id: Int, action: WorkflowAction, labels: [String], sentToHost: String?, receivedAt: Date, sentAt: Date?,
+        repository: String? = nil, github: GitHubJobContext? = nil, uncertainHost: String? = nil, cancellationRequested: Bool? = nil
+    ) {
         self.id = id
         self.action = action
         self.labels = labels
@@ -21,6 +27,8 @@ public struct RouterJobDTO: Codable {
         self.sentAt = sentAt
         self.repository = repository
         self.github = github
+        self.uncertainHost = uncertainHost
+        self.cancellationRequested = cancellationRequested
     }
 }
 
@@ -87,7 +95,7 @@ public struct RouterDispatchResponse: Codable {
 }
 
 /// An executor (host) as tracked by the router, including its last-polled status.
-public struct RouterHostDTO: Codable {
+public struct RouterHostDTO: Codable, Sendable {
     public let hostname: String
     public let url: String
     public let priority: Int

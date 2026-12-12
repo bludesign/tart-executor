@@ -12,7 +12,7 @@ public enum ExecutorJobState: String, Codable, Sendable {
 }
 
 /// A single job as tracked by the executor.
-public struct ExecutorJobDTO: Codable {
+public struct ExecutorJobDTO: Codable, Sendable {
     public let id: Int
     public let action: WorkflowAction
     public let state: ExecutorJobState
@@ -26,6 +26,9 @@ public struct ExecutorJobDTO: Codable {
     public let queuedAt: Date?
     public let startedAt: Date?
     public let github: GitHubJobContext?
+    /// A positive assignment from a lifecycle event. The VM name still identifies its creator.
+    public let assignedJobId: Int?
+    public let vmState: String?
 
     public init(
         id: Int,
@@ -40,7 +43,9 @@ public struct ExecutorJobDTO: Codable {
         vmUUID: String?,
         queuedAt: Date?,
         startedAt: Date?,
-        github: GitHubJobContext? = nil
+        github: GitHubJobContext? = nil,
+        assignedJobId: Int? = nil,
+        vmState: String? = nil
     ) {
         self.id = id
         self.action = action
@@ -55,23 +60,32 @@ public struct ExecutorJobDTO: Codable {
         self.queuedAt = queuedAt
         self.startedAt = startedAt
         self.github = github
+        self.assignedJobId = assignedJobId
+        self.vmState = vmState
     }
 }
 
 /// Response for `GET /api/v1/jobs`.
-public struct ExecutorJobsResponse: Codable {
+public struct ExecutorJobsResponse: Codable, Sendable {
     public let jobs: [ExecutorJobDTO]
+    /// False while cleanup may still find untracked VMs. Older executors omit this field.
+    public let startupComplete: Bool?
 
-    public init(jobs: [ExecutorJobDTO]) {
+    public init(jobs: [ExecutorJobDTO], startupComplete: Bool? = nil) {
         self.jobs = jobs
+        self.startupComplete = startupComplete
     }
 }
 
 /// Why a dispatch did not start a virtual machine. Absent when one was started.
 public enum DispatchSkipReason: String, Codable {
+    /// The host may have accepted the request. The router is checking ownership.
+    case uncertain
     /// A virtual machine for this job id already exists on this executor. Never overridden by
     /// `force` — cancel the job first if a replacement machine is really wanted.
     case virtualMachineExists = "virtual_machine_exists"
+    /// New VM starts are disabled on this executor, even for forced dispatches.
+    case paused
     /// The job is already queued or in progress here. Overridden by `force`.
     case alreadyTracked = "already_tracked"
     /// The executor has reached its VM, CPU, or memory capacity. Overridden by `force`, which
@@ -86,11 +100,9 @@ public enum DispatchSkipReason: String, Codable {
 /// Request body for `POST /api/v1/jobs/dispatch`.
 public struct ExecutorDispatchRequest: Codable {
     public let id: Int
-    /// The job's GitHub labels, **verbatim**. These become the runner's `--labels`, so any
-    /// reordering, filtering, or normalisation produces a runner GitHub will not match, which
-    /// leaves the job queued while the API reports success.
+    /// The job's complete GitHub label set for runner registration via `--labels`.
     public let labels: [String]
-    /// Bypasses the already-tracked and capacity guards. Never bypasses the existing-VM guard.
+    /// Bypasses tracking and capacity guards. Existing VMs and paused executors still block dispatch.
     public let force: Bool?
     public let repository: String?
     public let github: GitHubJobContext?
@@ -143,7 +155,7 @@ public struct ExecutorDispatchResponse: Codable {
 }
 
 /// A job GitHub currently reports as queued, annotated with what this executor would do with it.
-public struct GitHubQueuedJobDTO: Codable {
+public struct GitHubQueuedJobDTO: Codable, Sendable {
     public let id: Int
     public let runId: Int
     public let name: String
@@ -198,7 +210,7 @@ public struct GitHubQueuedJobDTO: Codable {
 
 /// Response for `GET /api/v1/github/queued-jobs`. A partial scan returns `200` with `warnings`
 /// populated rather than an error, so a degraded scan is never mistaken for an empty queue.
-public struct GitHubQueuedJobsResponse: Codable {
+public struct GitHubQueuedJobsResponse: Codable, Sendable {
     public let hostname: String
     public let runnerJobs: [GitHubJobContext]?
     public let jobs: [GitHubQueuedJobDTO]
@@ -233,9 +245,22 @@ public struct GitHubQueuedJobsResponse: Codable {
     }
 }
 
+/// Desired and confirmed state for `POST /api/v1/pause`.
+public struct ExecutorPauseState: Codable {
+    public let paused: Bool
+
+    public init(paused: Bool) {
+        self.paused = paused
+    }
+}
+
 /// Response for `GET /api/v1/status` (richer than the root `/status`).
 public struct ExecutorStatusResponse: Codable {
     public let hostname: String
+    public let paused: Bool?
+    public let startupComplete: Bool?
+    public let cleanupFailedVMs: [String]?
+    public let readyForMaintenance: Bool?
     public let inProgressJobs: Int
     public let pendingJobs: Int
     public let startedPendingJobs: Int
@@ -269,7 +294,11 @@ public struct ExecutorStatusResponse: Codable {
         defaultMemory: Int? = nil,
         diskTotalBytes: Int64? = nil,
         diskFreeBytes: Int64? = nil,
-        diskUsedBytes: Int64? = nil
+        diskUsedBytes: Int64? = nil,
+        paused: Bool? = nil,
+        startupComplete: Bool? = nil,
+        cleanupFailedVMs: [String]? = nil,
+        readyForMaintenance: Bool? = nil
     ) {
         self.hostname = hostname
         self.inProgressJobs = inProgressJobs
@@ -286,6 +315,10 @@ public struct ExecutorStatusResponse: Codable {
         self.diskTotalBytes = diskTotalBytes
         self.diskFreeBytes = diskFreeBytes
         self.diskUsedBytes = diskUsedBytes
+        self.paused = paused
+        self.startupComplete = startupComplete
+        self.cleanupFailedVMs = cleanupFailedVMs
+        self.readyForMaintenance = readyForMaintenance
     }
 }
 
@@ -319,6 +352,9 @@ public struct ExecutorSettingsResponse: Codable {
     public let totalMemory: Int
     public let loggingEndpoint: String?
     public let authEnabled: Bool
+    public let provisioningTimeoutSeconds: Int?
+    public let startupTimeoutSeconds: Int?
+    public let idleTimeoutSeconds: Int?
 
     public init(
         hostname: String,
@@ -336,7 +372,10 @@ public struct ExecutorSettingsResponse: Codable {
         cpuLimit: Int,
         totalMemory: Int,
         loggingEndpoint: String?,
-        authEnabled: Bool
+        authEnabled: Bool,
+        provisioningTimeoutSeconds: Int? = nil,
+        startupTimeoutSeconds: Int? = nil,
+        idleTimeoutSeconds: Int? = nil
     ) {
         self.hostname = hostname
         self.numberOfMachines = numberOfMachines
@@ -354,5 +393,8 @@ public struct ExecutorSettingsResponse: Codable {
         self.totalMemory = totalMemory
         self.loggingEndpoint = loggingEndpoint
         self.authEnabled = authEnabled
+        self.provisioningTimeoutSeconds = provisioningTimeoutSeconds
+        self.startupTimeoutSeconds = startupTimeoutSeconds
+        self.idleTimeoutSeconds = idleTimeoutSeconds
     }
 }

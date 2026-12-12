@@ -2,19 +2,30 @@ import Foundation
 import ShellDomain
 import VirtualMachineDomain
 
-public final class Tart {
-    private let homeProvider: TartHomeProvider
+public final class Tart: Sendable {
+    let homeDirectory: URL
     private let shell: Shell
-    private var environment: [String: String]? {
-        guard let homeFolderUrl = homeProvider.homeFolderUrl else {
-            return nil
-        }
-        return ["TART_HOME": homeFolderUrl.path(percentEncoded: false)]
+    private let executablePath: String?
+
+    public convenience init(homeProvider: TartHomeProvider, shell: Shell) {
+        self.init(homeDirectory: Self.resolveHomeDirectory(
+            configured: homeProvider.homeFolderUrl,
+            environment: ProcessInfo.processInfo.environment
+        ), shell: shell)
     }
 
-    public init(homeProvider: TartHomeProvider, shell: Shell) {
-        self.homeProvider = homeProvider
+    init(homeDirectory: URL, shell: Shell, executablePath: String? = nil) {
+        self.homeDirectory = homeDirectory.standardizedFileURL
         self.shell = shell
+        self.executablePath = executablePath
+    }
+
+    static func resolveHomeDirectory(configured: URL?, environment: [String: String]) -> URL {
+        if let configured { return configured }
+        if let path = environment["TART_HOME"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tart", isDirectory: true)
     }
 
     public func pull(sourceName: String, isInsecure: Bool) async throws {
@@ -94,11 +105,9 @@ public final class Tart {
         )
     }
 
-    /// Capacity of the volume backing the Tart home directory (or the user's home volume when no
-    /// `TART_HOME` override is configured). Returns `nil` if the volume can't be inspected.
+    /// Capacity of the same store used for the lease and every Tart subprocess.
     public func hostDiskUsage() -> TartDiskUsage? {
-        let url = homeProvider.homeFolderUrl ?? FileManager.default.homeDirectoryForCurrentUser
-        guard let values = try? url.resourceValues(forKeys: [
+        guard let values = try? homeDirectory.resourceValues(forKeys: [
             .volumeTotalCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey
         ]), let total = values.volumeTotalCapacity else {
@@ -192,19 +201,11 @@ private struct TartListRow: Decodable {
 private extension Tart {
     @discardableResult
     private func executeCommand(withArguments arguments: [String]) async throws -> String {
-        let locator = TartLocator(shell: shell)
-        let filePath = try locator.locate()
-        if let environment {
-            return try await shell.runExecutable(
-                atPath: filePath,
-                withArguments: arguments,
-                environment: environment
-            )
-        } else {
-            return try await shell.runExecutable(
-                atPath: filePath,
-                withArguments: arguments
-            )
-        }
+        let filePath = try executablePath ?? TartLocator(shell: shell).locate()
+        return try await shell.runExecutable(
+            atPath: filePath,
+            withArguments: arguments,
+            environment: ["TART_HOME": homeDirectory.path]
+        )
     }
 }

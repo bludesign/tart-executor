@@ -1,4 +1,3 @@
-import Combine
 import FlyingFox
 import Foundation
 import GitHubDomain
@@ -6,8 +5,11 @@ import LoggingDomain
 import TartCommon
 import VirtualMachineDomain
 
-public protocol ExecutorServerSettings {
+public protocol ExecutorServerSettings: Sendable {
     var numberOfMachines: Int { get }
+    var provisioningTimeoutSeconds: Int { get }
+    var startupTimeoutSeconds: Int { get }
+    var idleTimeoutSeconds: Int { get }
     var runnerLabels: String { get }
     var webhookPort: Int { get }
     var routerUrl: String? { get }
@@ -26,7 +28,13 @@ public protocol ExecutorServerSettings {
     var gitHubScan: GitHubScanConfiguration { get }
 }
 
-final class ExecutorServer {
+public extension ExecutorServerSettings {
+    var provisioningTimeoutSeconds: Int { 1_800 }
+    var startupTimeoutSeconds: Int { 300 }
+    var idleTimeoutSeconds: Int { 600 }
+}
+
+actor ExecutorServer {
     private let decoder = JSONDecoder.api
     private let encoder = JSONEncoder()
     private var server: HTTPServer?
@@ -38,7 +46,6 @@ final class ExecutorServer {
 
     // Fleet webhook functionality
     let logger: Logger
-    private var executorServerTask: Task<(), any Error>?
     let jobHandler: ExecutorJobHandler
     let gitHubRunnerLabels: Set<String>
     let planner: ExecutorJobPlanner
@@ -46,7 +53,6 @@ final class ExecutorServer {
     /// which case the `/api/v1/github/*` routes answer `503`.
     let queuedJobsProvider: GitHubQueuedJobsProviding?
     private var observationTask: Task<Void, Never>?
-    private var cancellables = Set<AnyCancellable>()
     let settings: ExecutorServerSettings
     let virtualMachineProvider: VirtualMachineProvider
 
@@ -78,7 +84,10 @@ final class ExecutorServer {
             logger: logger,
             numberOfMachines: settings.numberOfMachines,
             cpuLimit: settings.cpuLimit,
-            totalMemory: settings.totalMemory
+            totalMemory: settings.totalMemory,
+            statusProvider: queuedJobsProvider,
+            provisioningTimeout: .seconds(settings.provisioningTimeoutSeconds),
+            idleTimeout: .seconds(settings.idleTimeoutSeconds)
         )
 
         Task {
@@ -101,6 +110,8 @@ final class ExecutorServer {
             LogParameterKey.numberOfMachines: "\(settings.numberOfMachines)",
             LogParameterKey.hostname: settings.hostname
         ])
+        try virtualMachineProvider.acquireStoreOwnership()
+        await jobHandler.beginStartup()
         let server = HTTPServer(port: UInt16(settings.webhookPort))
         self.server = server
 
@@ -118,38 +129,18 @@ final class ExecutorServer {
                     github: webhookResponse.jobContext
                 )
                 await jobHandler.observeJob(webhookResponse.jobContext)
-                let result = await handleWorkflowJob(workflowJob)
-                if !result {
-                    return .init(statusCode: .badGateway)
-                }
+                let status = await handleWorkflowJob(workflowJob, runnerName: webhookResponse.workflow_job.runner_name)
+                return .init(statusCode: status)
             } catch {
-                throw error
+                return .init(statusCode: .badRequest)
             }
-            return .init(statusCode: .ok)
         }
 
         await server.appendRoute("POST /router") { [weak self] request in
             guard let self else {
                 return .init(statusCode: .badGateway)
             }
-            do {
-                let bodyData = try await request.bodyData
-                let webhookResponse = try decoder.decode(WebhookResponse.self, from: bodyData)
-                let workflowJob = WorkflowJob(
-                    id: webhookResponse.workflow_job.id,
-                    action: .routerStart,
-                    labels: webhookResponse.workflow_job.labels,
-                    github: webhookResponse.jobContext
-                )
-                await jobHandler.observeJob(webhookResponse.jobContext)
-                let result = await handleWorkflowJob(workflowJob)
-                if !result {
-                    return .init(statusCode: .badGateway)
-                }
-            } catch {
-                throw error
-            }
-            return .init(statusCode: .ok)
+            return await routerResponse(for: request)
         }
 
         await server.appendRoute("GET /metrics") { [weak self] _ in
@@ -160,9 +151,12 @@ final class ExecutorServer {
             let labels = "{hostname=\"\(settings.hostname)\"}"
             let string = """
 tart_executor_in_progress_jobs\(labels) \(jobStatus.inProgressJobs)
+tart_executor_paused\(labels) \(jobStatus.paused ? 1 : 0)
 tart_executor_pending_jobs\(labels) \(jobStatus.pendingJobs)
 tart_executor_started_pending_jobs\(labels) \(jobStatus.startedPendingJobs)
 tart_executor_virtual_machines\(labels) \(jobStatus.virtualMachines)
+tart_executor_cleanup_failed\(labels) \(jobStatus.cleanupFailedVMs.count)
+tart_executor_ready_for_maintenance\(labels) \(jobStatus.readyForMaintenance ? 1 : 0)
 tart_executor_virtual_machine_limit\(labels) \(settings.numberOfMachines)
 tart_executor_cpu_limit\(labels) \(settings.cpuLimit)
 tart_executor_cpu_used\(labels) \(jobStatus.cpuUsed)
@@ -190,7 +184,8 @@ tart_executor_memory_used\(labels) \(jobStatus.memoryUsed)
                 totalMemory: settings.totalMemory,
                 memoryUsed: jobStatus.memoryUsed,
                 defaultCpu: settings.defaultCpu,
-                defaultMemory: settings.defaultMemory
+                defaultMemory: settings.defaultMemory,
+                paused: jobStatus.paused
             )
 
             let body = try encoder.encode(status)
@@ -204,8 +199,8 @@ tart_executor_memory_used\(labels) \(jobStatus.memoryUsed)
             do {
                 let bodyData = try await request.bodyData
                 let cancelRequest = try decoder.decode(CancelJobsRequest.self, from: bodyData)
-                await jobHandler.cancelJobsByLabels(cancelRequest.labels)
-                return .init(statusCode: .ok)
+                let count = await jobHandler.cancelJobsByLabels(cancelRequest.labels)
+                return .init(statusCode: count == nil ? .conflict : .ok)
             } catch {
                 logger.error("Executor Web Server Cancel Error", parameters: [
                     LogParameterKey.error: error.localizedDescription
@@ -234,9 +229,11 @@ tart_executor_memory_used\(labels) \(jobStatus.memoryUsed)
             }
             throw error
         }
-        await removeLeftoverVirtualMachines()
-        observationTask = Task { [weak self] in
+        let standalone = settings.routerUrl == nil
+        observationTask = Task { [weak self, jobHandler] in
+            await jobHandler.finishStartup()
             while !Task.isCancelled {
+                if standalone { await jobHandler.reconcileStandaloneJobs() }
                 await self?.refreshJobMetadata()
                 do { try await Task.sleep(for: .seconds(30)) } catch { break }
             }
@@ -249,24 +246,5 @@ tart_executor_memory_used\(labels) \(jobStatus.memoryUsed)
         observationTask?.cancel()
         await server?.stop()
         server = nil
-    }
-}
-
-private extension ExecutorServer {
-    func removeLeftoverVirtualMachines() async {
-        do {
-            let removedNames = try await virtualMachineProvider.removeVirtualMachines(
-                namePrefix: ExecutorConstants.virtualMachineNamePrefix
-            )
-            guard !removedNames.isEmpty else { return }
-            logger.info("Executor Removed Leftover Virtual Machines", parameters: [
-                LogParameterKey.vmName: removedNames.joined(separator: ","),
-                LogParameterKey.cancelledCount: "\(removedNames.count)"
-            ])
-        } catch {
-            logger.error("Executor Removing Leftover Virtual Machines Error", parameters: [
-                LogParameterKey.error: error.localizedDescription
-            ])
-        }
     }
 }

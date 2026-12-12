@@ -1,6 +1,7 @@
 import Foundation
 import LoggingDomain
 import SSHDomain
+import Synchronization
 @testable import VirtualMachineData
 import VirtualMachineDomain
 import XCTest
@@ -35,7 +36,10 @@ final class TartVirtualMachineProviderTests: XCTestCase {
             )
             XCTFail("Expected configuration failure")
         } catch {
-            XCTAssertEqual(error as? ConfigurationFailure, .memory)
+            let cleanup = error as? VirtualMachineCleanupError
+            XCTAssertEqual(cleanup?.cause as? ConfigurationFailure, .memory)
+            XCTAssertEqual(cleanup?.cleanupError as? ConfigurationFailure, .cleanup)
+            XCTAssertEqual(cleanup?.name, virtualMachine.name)
         }
 
         XCTAssertEqual(virtualMachine.operations, ["cpu", "memory", "delete"])
@@ -71,11 +75,12 @@ private enum ConfigurationFailure: LocalizedError {
 }
 
 private final class ConfigurationLogger: Logger {
-    private(set) var errors = [String]()
+    private let storage = Mutex([String]())
+    var errors: [String] { storage.withLock { $0 } }
 
     func info(_: String, parameters _: [String: String]?) {}
     func error(_ message: String, parameters _: [String: String]?) {
-        errors.append(message)
+        storage.withLock { $0.append(message) }
     }
 }
 
@@ -83,7 +88,8 @@ private final class ConfiguringVirtualMachine: VirtualMachine {
     let name = "tart-executor-test-clone"
     let canStart = true
     let runnerLabels: String? = nil
-    private(set) var operations = [String]()
+    private let operationLog = Mutex([String]())
+    var operations: [String] { operationLog.withLock { $0 } }
     private let failure: ConfigurationFailure?
     private let deletionFails: Bool
 
@@ -94,16 +100,16 @@ private final class ConfiguringVirtualMachine: VirtualMachine {
 
     func start(netBridgedAdapter _: String?, isHeadless _: Bool) async throws {}
     func setCpu(_: Int) async throws {
-        operations.append("cpu")
+        operationLog.withLock { $0.append("cpu") }
         if failure == .cpu { throw ConfigurationFailure.cpu }
     }
     func setMemory(_: Int) async throws {
-        operations.append("memory")
+        operationLog.withLock { $0.append("memory") }
         if failure == .memory { throw ConfigurationFailure.memory }
     }
     func clone(named _: String, isInsecure _: Bool) async throws -> VirtualMachine { self }
     func delete() async throws {
-        operations.append("delete")
+        operationLog.withLock { $0.append("delete") }
         if deletionFails { throw ConfigurationFailure.cleanup }
     }
     func getIPAddress(shouldUseArpResolver _: Bool) async throws -> String { "127.0.0.1" }
@@ -118,4 +124,21 @@ private struct UnusedSSHClient: SSHClient {
 private struct UnusedSSHConnection: SSHConnection {
     func executeCommand(_: String) async throws {}
     func close() async throws {}
+}
+
+private final class UnusedCredentials: VirtualMachineSSHCredentialsStore {
+    var username: String? { nil }
+    var password: String? { nil }
+}
+
+func makeStoreTestProvider(tart: Tart) -> any VirtualMachineProvider {
+    let logger = ConfigurationLogger()
+    let ssh = VirtualMachineSSHClient(
+        logger: logger,
+        client: UnusedSSHClient(),
+        ipAddressReader: RetryingVirtualMachineIPAddressReader(),
+        credentialsStore: UnusedCredentials(),
+        connectionHandler: CompositeVirtualMachineSSHConnectionHandler([])
+    )
+    return TartVirtualMachineProvider(logger: logger, tart: tart, sshClient: ssh)
 }

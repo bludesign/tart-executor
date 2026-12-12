@@ -120,18 +120,9 @@ struct GitHubJob: Decodable {
     }
 }
 
-/// GitHub returns `2026-08-12T10:00:00Z`; some fields carry fractional seconds.
 enum GitHubDateParser {
-    private static let withFractionalSeconds: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-
-    private static let plain = ISO8601DateFormatter()
-
     static func date(from string: String?) -> Date? {
         guard let string else { return nil }
-        return plain.date(from: string) ?? withFractionalSeconds.date(from: string)
+        return try? Date.ISO8601FormatStyle().parse(string)
     }
 }

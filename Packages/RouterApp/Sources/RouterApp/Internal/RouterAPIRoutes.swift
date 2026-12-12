@@ -6,7 +6,7 @@ extension RouterServer {
     /// Registers the `/api/v1/*` management & debugging routes on the shared HTTP server.
     /// All routes except `health`, `openapi.yaml`, and `docs` require the bearer token when one
     /// is configured.
-    func registerManagementRoutes(on server: HTTPServer) async {
+    func registerManagementRoutes(on server: HTTPServer, port: Int) async {
         // MARK: Health & status
 
         await server.appendRoute("GET /api/v1/health") { [weak self] _ in
@@ -42,7 +42,7 @@ extension RouterServer {
             let response = RouterSettingsResponse(
                 hostname: hostname,
                 labels: labels.sorted(),
-                port: listeningPort,
+                port: port,
                 loggingEndpoint: nil,
                 authEnabled: apiToken?.isEmpty == false,
                 hosts: hosts.map { host in
@@ -85,9 +85,13 @@ extension RouterServer {
             guard let id = request.routeParameters["id", of: Int.self] else {
                 return .jsonError("Invalid job id", statusCode: .badRequest)
             }
-            let cancelled = await jobHandler.cancelJob(id: id)
-            let response = CancelResponse(cancelled: cancelled, cancelledCount: cancelled ? 1 : 0)
-            return .json(response, statusCode: cancelled ? .ok : .notFound, encoder: apiEncoder)
+            do {
+                let cancelled = try await jobHandler.cancelJob(id: id)
+                let response = CancelResponse(cancelled: cancelled, cancelledCount: cancelled ? 1 : 0)
+                return .json(response, statusCode: cancelled ? .ok : .notFound, encoder: apiEncoder)
+            } catch {
+                return .jsonError("Dispatch suspended. Retry cancellation to confirm executor cleanup.", statusCode: .badGateway)
+            }
         }
 
         await server.appendRoute("POST /api/v1/jobs/cancel") { [weak self] request in
@@ -96,8 +100,11 @@ extension RouterServer {
             do {
                 let bodyData = try await request.bodyData
                 let cancelRequest = try apiDecoder.decode(CancelJobsRequest.self, from: bodyData)
-                await jobHandler.cancelJobsWithLabels(cancelRequest.labels)
-                return .json(CancelResponse(cancelled: true), encoder: apiEncoder)
+                guard !cancelRequest.labels.isEmpty else { return .jsonError("Missing labels", statusCode: .badRequest) }
+                guard let cancelled = await jobHandler.cancelJobsWithLabels(cancelRequest.labels) else {
+                    return .jsonError("Matching queued jobs removed. Check unconfirmed assignments and retry cancellation.", statusCode: .badGateway)
+                }
+                return .json(CancelResponse(cancelled: cancelled), encoder: apiEncoder)
             } catch {
                 return .jsonError("Invalid request body", statusCode: .badRequest)
             }
@@ -155,6 +162,13 @@ extension RouterServer {
                 github: dispatchRequest.github
             )
             switch outcome {
+            case .invalidResources:
+                return .jsonError("Invalid or conflicting resource labels", statusCode: .unprocessableContent)
+            case let .uncertain(hostname):
+                return .json(RouterDispatchResponse(
+                    started: false, jobId: dispatchRequest.id, sentToHost: hostname, forced: force,
+                    reason: .uncertain, message: "Delivery is unconfirmed. Checking executor inventory before retrying."
+                ), encoder: apiEncoder)
             case let .sent(hostname):
                 let response = RouterDispatchResponse(
                     started: true,
@@ -170,7 +184,7 @@ extension RouterServer {
                     sentToHost: sentToHost,
                     forced: force,
                     reason: .alreadyTracked,
-                    message: "The router already tracks this job as \(action.rawValue). Pass force to place it again."
+                    message: "The router already tracks this job as \(action.rawValue). Check its executor before dispatching again."
                 )
                 return .json(response, statusCode: .conflict, encoder: apiEncoder)
             case .noHostAvailable:
@@ -181,7 +195,7 @@ extension RouterServer {
                     jobId: dispatchRequest.id,
                     forced: force,
                     reason: .noHostAvailable,
-                    message: "No executor had capacity for this job. It stays queued and will be sent when one frees up."
+                    message: "No eligible executor is available. The job will stay queued until one can run it."
                 )
                 return .json(response, encoder: apiEncoder)
             }
@@ -228,7 +242,7 @@ extension RouterServer {
 
     /// Returns a `401` response when a token is configured and the request is not authorized,
     /// otherwise `nil`.
-    func authorizationFailure(for request: HTTPRequest) -> HTTPResponse? {
+    nonisolated func authorizationFailure(for request: HTTPRequest) -> HTTPResponse? {
         guard APIAuth.isAuthorized(authorizationHeader: request.headers[.authorization], token: apiToken) else {
             return .jsonError("Unauthorized", statusCode: .unauthorized)
         }

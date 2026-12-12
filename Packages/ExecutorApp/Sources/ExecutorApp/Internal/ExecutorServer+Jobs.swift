@@ -4,10 +4,24 @@ import GitHubDomain
 import TartCommon
 
 extension ExecutorServer {
+    func routerResponse(for request: HTTPRequest) async -> HTTPResponse {
+        guard let delivery = try? await apiDecoder.decode(WebhookResponse.self, from: request.bodyData) else {
+            return .init(statusCode: .badRequest)
+        }
+        let force = delivery.force == true
+        if force, let denied = authorizationFailure(for: request) { return denied }
+        let job = WorkflowJob(
+            id: delivery.workflow_job.id, action: .routerStart,
+            labels: delivery.workflow_job.labels, github: delivery.jobContext
+        )
+        await jobHandler.observeJob(delivery.jobContext)
+        return .init(statusCode: await handleWorkflowJob(job, forceRouterAdmission: force))
+    }
+
     /// Validates a workflow job's labels and hands it to the job handler. Shared by the webhook
     /// routes (`POST /` and `POST /router`) so the management API can never take a different
     /// path to a virtual machine than GitHub does.
-    func handleWorkflowJob(_ workflowJob: WorkflowJob) async -> Bool {
+    func handleWorkflowJob(_ workflowJob: WorkflowJob, runnerName: String? = nil, forceRouterAdmission: Bool = false) async -> HTTPStatusCode {
         let pendingJob: ExecutorPendingJob
         do {
             pendingJob = try planner.makePendingJob(
@@ -17,7 +31,7 @@ extension ExecutorServer {
             )
         } catch {
             logPlanFailure(error, workflowJob: workflowJob)
-            return false
+            return workflowJob.action == .routerStart ? .conflict : .badGateway
         }
 
         logger.info("Executor Handle Workflow Job Received", parameters: [
@@ -29,7 +43,17 @@ extension ExecutorServer {
             LogParameterKey.memory: pendingJob.memory.map { "\($0)" } ?? "default"
         ])
 
-        return await jobHandler.handle(pendingJob: pendingJob)
+        if workflowJob.action == .routerStart {
+            switch await jobHandler.routerAdmission(pendingJob, force: forceRouterAdmission) {
+            case .accepted:
+                return .ok
+            case .cleaningUp:
+                return .locked
+            case .rejected:
+                return .conflict
+            }
+        }
+        return await jobHandler.handle(pendingJob: pendingJob, runnerName: runnerName) ? .ok : .badGateway
     }
 
     /// Handles `POST /api/v1/jobs/dispatch`: starts a machine for a job the executor never heard
@@ -86,6 +110,7 @@ extension ExecutorServer {
             return .json(response, statusCode: .unprocessableContent, encoder: apiEncoder)
         }
 
+        let plan = pendingJob.plan
         let outcome = await jobHandler.dispatch(pendingJob: pendingJob, force: force)
         switch outcome {
         case let .started(vmName):
@@ -94,9 +119,9 @@ extension ExecutorServer {
                 jobId: workflowJob.id,
                 hostname: settings.hostname,
                 vmName: vmName,
-                imageName: pendingJob.imageName,
-                cpu: pendingJob.cpu,
-                memory: pendingJob.memory,
+                imageName: plan.imageName,
+                cpu: plan.cpu,
+                memory: plan.memory,
                 forced: force
             )
             return .json(response, encoder: apiEncoder)
@@ -114,6 +139,19 @@ extension ExecutorServer {
                 statusCode: .conflict,
                 encoder: apiEncoder
             )
+        case .skippedPaused:
+            return .json(
+                ExecutorDispatchResponse(
+                    started: false,
+                    jobId: workflowJob.id,
+                    hostname: settings.hostname,
+                    forced: force,
+                    reason: .paused,
+                    message: "This executor is paused. Resume it or choose another executor."
+                ),
+                statusCode: .conflict,
+                encoder: apiEncoder
+            )
         case let .skippedAlreadyTracked(state):
             return .json(
                 ExecutorDispatchResponse(
@@ -122,7 +160,7 @@ extension ExecutorServer {
                     hostname: settings.hostname,
                     forced: force,
                     reason: .alreadyTracked,
-                    message: "The job is already tracked as \(state.rawValue). Pass force to start a machine anyway."
+                    message: state.map { "The job is already tracked as \($0.rawValue)." } ?? "The job already completed or was cancelled."
                 ),
                 statusCode: .conflict,
                 encoder: apiEncoder
@@ -146,8 +184,8 @@ extension ExecutorServer {
                     started: false,
                     jobId: workflowJob.id,
                     hostname: settings.hostname,
-                    cpu: pendingJob.cpu,
-                    memory: pendingJob.memory,
+                    cpu: plan.cpu,
+                    memory: plan.memory,
                     forced: force,
                     reason: .atCapacity,
                     message: "Insufficient aggregate resources: CPU \(cpuUsed)/\(cpuLimit), memory \(memoryUsed)/\(memoryLimit) MB."
@@ -160,7 +198,7 @@ extension ExecutorServer {
 
     /// Maps a job's GitHub labels to what this executor would do with it, for the
     /// `GET /api/v1/github/queued-jobs` response.
-    func queuedJobDTO(for job: GitHubQueuedJob) -> GitHubQueuedJobDTO {
+    nonisolated func queuedJobDTO(for job: GitHubQueuedJob) -> GitHubQueuedJobDTO {
         let workflowJob = WorkflowJob(id: job.id, action: .queued, labels: job.labels)
         var plan: ExecutorJobPlan?
         var mismatchReason: String?

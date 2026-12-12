@@ -3,6 +3,8 @@ import LoggingDomain
 import TartCommon
 
 actor RouterJobHandler {
+    typealias AdmissionRequest = @Sendable (URLRequest) async throws -> URLResponse
+
     struct StatusCounts {
         let pendingJobs: Int
         let pendingJobsUnsent: Int
@@ -11,36 +13,30 @@ actor RouterJobHandler {
         let availableHosts: Int
     }
 
-    private enum JobError: Error {
-        case errorSending
-    }
-
     enum Constants {
-        // How long a host must continuously report fewer virtual machines than the number of
-        // jobs attributed to it before those jobs are considered lost and requeued. Must be
-        // longer than the delay between a virtual machine shutting down and GitHub delivering
-        // the completed webhook for the job it ran.
+        /// Grace period for a completed webhook to arrive after the VM exits.
         static let lostJobRequeueInterval: TimeInterval = 15
+        static let maxPlacementChecks = 4
     }
 
     // Module-internal rather than private so `RouterJobHandler+Dispatch` can reach them; the
     // actor itself is internal, so this widens nothing outside RouterApp.
-    nonisolated let logger: Logger
-    private let decoder = JSONDecoder()
+    let logger: Logger
+    let inventorySource: any RouterGitHubReconciling
     var jobs = [Int: RouterPendingJob]()
     let reconciler: (any RouterGitHubReconciling)?
     let runnerLabels: Set<String>
     let session: URLSession
+    let requestAdmission: AdmissionRequest
     let executorApiToken: String?
     var completedJobs = [Int: Date]()
     var reconciledAt = [Int: Date]()
     var isReconciling = false
     var recoveryAttemptedAt = [Int: Date]()
-    var reconciledCompletedJobs = Set<Int>()
-    var hosts: [TartHost]
+    var checkingPlacements = Set<Int>()
+    let hosts: [TartHost]
     private var isUpdatingStatus = false
     private var needsAnotherUpdate = false
-    var hostDeficitSince = [ObjectIdentifier: Date]()
 
     var pendingJobs: Int {
         jobs.count
@@ -54,32 +50,40 @@ actor RouterJobHandler {
         jobs.reduce(0) { $0 + ($1.value.workflowJob.action == .queued ? 1 : 0) }
     }
 
+    private var availableStatuses: [TartHostStatus] {
+        hosts.compactMap(\.lastStatus).filter { $0.paused != true }
+    }
+
     var availableVirtualMachines: Int {
-        hosts.reduce(0) { $0 + (($1.lastStatus?.virtualMachineLimit ?? 0) - ($1.lastStatus?.activeVirtualMachines ?? 0)) }
+        availableStatuses.reduce(0) { $0 + max(0, $1.virtualMachineLimit - $1.activeVirtualMachines) }
     }
 
     var availableHosts: Int {
-        hosts.reduce(0) { $0 + ($1.lastStatus != nil ? 1 : 0) }
+        availableStatuses.count
     }
 
-    init(hosts: [TartHost], logger: Logger, reconciler: (any RouterGitHubReconciling)? = nil, runnerLabels: Set<String> = [], session: URLSession = .shared, executorApiToken: String? = nil) {
+    init(
+        hosts: [TartHost], logger: Logger, reconciler: (any RouterGitHubReconciling)? = nil,
+        runnerLabels: Set<String> = [], session: URLSession = .shared, executorApiToken: String? = nil,
+        requestAdmission: AdmissionRequest? = nil
+    ) {
         self.hosts = hosts
         self.logger = logger
         self.reconciler = reconciler
+        // Inventory is required for safe delivery even when GitHub reconciliation is disabled.
+        inventorySource = reconciler ?? RouterGitHubReconciler(
+            hosts: hosts, labels: runnerLabels, logger: logger, apiToken: executorApiToken, session: session
+        )
         self.runnerLabels = runnerLabels
         self.session = session
+        self.requestAdmission = requestAdmission ?? { try await session.data(for: $0).1 }
         self.executorApiToken = executorApiToken
     }
 
-    func handleJob(job newJob: RouterPendingJob) async {
+    func handleJob(job newJob: RouterPendingJob, runnerName: String? = nil) async {
         logger.info("Job Router Handle", job: newJob)
 
-        if newJob.workflowJob.action == .completed {
-            rememberCompletedJob(id: newJob.id)
-        }
-
-        await updateStatus(shouldSendJobs: false)
-
+        guard newJob.workflowJob.action != .queued || newJob.workflowJob.hasValidResourceLabels else { return }
         let job: RouterPendingJob
         switch newJob.workflowJob.action {
         case .queued, .inProgress:
@@ -108,75 +112,43 @@ actor RouterJobHandler {
                 )
             }
         case .completed:
-            let removedJob = jobs.removeValue(forKey: newJob.id)
-            reconciledAt[newJob.id] = nil
-            if let removedJob, removedJob.workflowJob.action == .inProgress {
-                // The job ran to completion. If it was never attributed to a host it ran on a
-                // virtual machine that is still attributed to another queued job; take over
-                // that attribution so the queued job is sent out again.
-                adoptHostAttribution(for: removedJob)
-            }
-            let remainingJobs = jobs.values.filter { existingJob in
-                existingJob.workflowJob.labels == newJob.workflowJob.labels
-            }.count
-            if remainingJobs == 0 {
-                // No jobs are left with these labels, so any idle virtual machine waiting for
-                // work with these labels will never receive a job. Cancel them on all hosts.
-                // This intentionally also runs for jobs this router doesn't know, so idle
-                // machines left over from before a router restart are still cleaned up.
-                await cancelJobsWithLabels(newJob.workflowJob.labels)
-            }
+            let removed = finishJob(id: newJob.id)
+            await completeRunner(
+                jobId: newJob.id, runnerName: runnerName ?? removed?.confirmedRunnerName,
+                known: removed != nil, borrowed: removed?.borrowedRunner
+            )
             await updateStatus()
             return
         case .waiting, .unknown, .routerStart:
             return
         }
 
-        if job.workflowJob.action == .inProgress {
-            adoptHostAttribution(for: job)
+        if newJob.workflowJob.action == .inProgress, let runnerName, !runnerName.isEmpty {
+            job.confirmedRunnerName = runnerName
+            let inventory = await fleetInventory()
+            guard jobs[job.id] === job, job.confirmedRunnerName == runnerName else { return }
+            await confirmAssignment(job, runnerName: runnerName, ownership: inventory)
         }
         await updateStatus()
     }
 
-    func cancelJobsWithLabels(_ labels: Set<String>) async {
-        await withTaskGroup(of: Void.self) { [weak self] group in
-            guard let self else { return }
-            await hosts.forEach { [weak self] host in
-                group.addTask { [weak self] in
-                    guard let self else { return }
-                    do {
-                        try await Self.cancelJobsByLabels(host: host, labels: labels, logger: logger, session: session)
-                    } catch {
-                        logger.error("Executor API Job Cancel With Labels Error", host: host, labels: labels, error: error)
-                    }
-                }
-            }
-        }
-    }
-
-    func updateStatus(shouldSendJobs: Bool = true) async {
+    func updateStatus() async {
         // The timer, executor callbacks, and webhooks can all trigger an update while one is
         // already running. Re-entrant runs would send the same job to multiple hosts, so
         // coalesce concurrent calls into a follow-up pass of the running update instead.
         guard !isUpdatingStatus else {
-            if shouldSendJobs {
-                needsAnotherUpdate = true
-            }
+            needsAnotherUpdate = true
             return
         }
         isUpdatingStatus = true
         defer {
             isUpdatingStatus = false
         }
-        var shouldSend = shouldSendJobs
         repeat {
             needsAnotherUpdate = false
             await pollHostStatuses()
-            requeueLostJobs()
-            if shouldSend {
-                await sendQueuedJobs()
-            }
-            shouldSend = true
+            let checkedForceRequests = await reconcilePlacements()
+            await sendQueuedJobs(checkedForceRequests: checkedForceRequests)
         } while needsAnotherUpdate
     }
 
@@ -194,14 +166,15 @@ actor RouterJobHandler {
 
     func hostsSnapshot() -> [RouterHostDTO] {
         hosts.map { host in
-            RouterHostDTO(
+            let status = host.lastStatus
+            return RouterHostDTO(
                 hostname: host.hostname,
                 url: host.url.absoluteString,
                 priority: host.priority,
                 cpuLimit: host.cpuLimit,
                 memoryLimit: host.memoryLimit,
-                reachable: host.lastStatus != nil,
-                lastStatus: host.lastStatus
+                reachable: status != nil,
+                lastStatus: status
             )
         }
     }
@@ -220,21 +193,6 @@ actor RouterJobHandler {
         )
     }
 
-    /// Removes a job from the router queue and, if it was already dispatched, cancels it on the
-    /// host it was sent to (by label set). Returns whether a job with that id existed.
-    func cancelJob(id: Int) async -> Bool {
-        guard let job = jobs.removeValue(forKey: id) else {
-            return false
-        }
-        rememberCompletedJob(id: id)
-        reconciledAt[id] = nil
-        logger.info("Job Router Cancelled By Id", job: job)
-        if let host = job.sentToHost {
-            try? await Self.cancelJobsByLabels(host: host, labels: job.workflowJob.labels, logger: logger, session: session)
-        }
-        return true
-    }
-
     private func routerJobDTO(for job: RouterPendingJob) -> RouterJobDTO {
         RouterJobDTO(
             id: job.id,
@@ -244,87 +202,43 @@ actor RouterJobHandler {
             receivedAt: job.receivedAt,
             sentAt: job.sentAt,
             repository: job.repository,
-            github: job.workflowJob.github
+            github: job.workflowJob.github,
+            uncertainHost: job.uncertainHost?.hostname,
+            cancellationRequested: job.cancellationRequested
         )
-    }
-}
-
-extension RouterJobHandler {
-    static func sendJob(host: TartHost, job: RouterPendingJob, logger: Logger, session: URLSession) async throws {
-        logger.info("Executor Send Job", job: job, host: host)
-        var hostRequest = URLRequest(url: host.url.appending(path: "/router"))
-        hostRequest.httpMethod = "POST"
-        var payload = (try? JSONDecoder.api.decode(WebhookResponse.self, from: job.bodyData))?.workflow_job
-            ?? .init(id: job.id, labels: job.workflowJob.labels)
-        payload.github = job.workflowJob.github
-        hostRequest.httpBody = try JSONEncoder.api.encode(WebhookResponse(
-            action: .queued, workflow_job: payload,
-            repository: job.repository.map { .init(fullName: $0) }
-        ))
-        job.headers.forEach { header, value in
-            if header.rawValue.lowercased() != "content-length" {
-                hostRequest.setValue(value, forHTTPHeaderField: header.rawValue)
-            }
-        }
-        hostRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (_, response) = try await session.data(for: hostRequest)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw JobError.errorSending
-        }
-    }
-
-    static func cancelJobsByLabels(host: TartHost, labels: Set<String>, logger: Logger, session: URLSession) async throws {
-        var hostRequest = URLRequest(url: host.url.appending(path: "/cancel"))
-        hostRequest.httpMethod = "POST"
-        hostRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let cancelRequest = CancelJobsRequest(labels: labels)
-        let encoder = JSONEncoder()
-        hostRequest.httpBody = try encoder.encode(cancelRequest)
-
-        let (_, response) = try await session.data(for: hostRequest)
-        if (response as? HTTPURLResponse)?.statusCode != 200 {
-            throw JobError.errorSending
-        }
-    }
-
-    // GitHub assigns jobs to any runner with matching labels, so a job can start on a virtual
-    // machine that was created for a different queued job. When a job starts (or completes)
-    // without ever having been attributed to a host, take over the attribution from a job that
-    // is still queued, so that job is sent out again to replace the machine it lost.
-    func adoptHostAttribution(for job: RouterPendingJob) {
-        guard job.sentToHost == nil else { return }
-        guard let donorJob = jobs.values.first(where: { existingJob in
-            existingJob.id != job.workflowJob.id &&
-            existingJob.workflowJob.labels == job.workflowJob.labels &&
-            existingJob.workflowJob.action == .queued &&
-            existingJob.sentToHost != nil
-        }) else {
-            logger.error("Job Router No Existing Job Found", job: job)
-            return
-        }
-        job.sentToHost = donorJob.sentToHost
-        donorJob.sentToHost = nil
     }
 
     private func pollHostStatuses() async {
-        await withTaskGroup(of: Void.self) { [weak self] group in
-            guard let self else { return }
-            await hosts.forEach { [weak self] host in
-                group.addTask { [weak self] in
-                    guard let self else { return }
+        // Child tasks return immutable snapshots. Publish the complete poll in one actor turn.
+        let results = await withTaskGroup(of: (Int, Result<TartHostStatus, Error>).self) { group in
+            for (index, host) in hosts.enumerated() {
+                let url = host.url.appending(path: "/status")
+                group.addTask { [session] in
                     do {
-                        let url = host.url.appending(path: "/status")
-                        let (data, _) = try await session.data(from: url)
-                        let status = try decoder.decode(TartHostStatus.self, from: data)
-                        host.lastStatus = status
+                        var request = URLRequest(url: url, timeoutInterval: 5)
+                        request.cachePolicy = .reloadIgnoringLocalCacheData
+                        let (data, response) = try await session.data(for: request)
+                        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                            throw URLError(.badServerResponse)
+                        }
+                        return (index, .success(try JSONDecoder().decode(TartHostStatus.self, from: data)))
                     } catch {
-                        host.lastStatus = nil
-                        logger.error("Executor API Get Status Error", host: host, error: error)
+                        return (index, .failure(error))
                     }
                 }
             }
+            var results = [(Int, Result<TartHostStatus, Error>)]()
+            for await result in group { results.append(result) }
+            return results
+        }
+        for (index, result) in results {
+            let host = hosts[index]
+            do {
+                host.lastStatus = try result.get()
+            } catch {
+                host.lastStatus = nil
+                logger.error("Executor API Get Status Error", host: host, error: error)
+            }
         }
     }
-
 }

@@ -36,7 +36,7 @@ public enum APIDocs {
         """
         return HTTPResponse(
             statusCode: .ok,
-            headers: [.contentType: "text/html; charset=utf-8"],
+            headers: HTTPHeaders([.contentType: "text/html; charset=utf-8"]),
             body: Data(html.utf8)
         )
     }

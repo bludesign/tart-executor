@@ -1,5 +1,4 @@
 import EnvironmentSettings
-import FileSystemData
 import Foundation
 import GitHubData
 import GitHubDomain
@@ -17,7 +16,7 @@ public protocol ExecutorEnvironment: VirtualMachineSSHCredentialsStore,
                                      GitHubActionsRunnerConfiguration,
                                      ExecutorServerSettings { }
 
-public final class ExecutorComposer {
+public final class ExecutorComposer: Sendable {
     private let environment: ExecutorEnvironment
     private let executorServer: ExecutorServer
 
@@ -53,7 +52,8 @@ public final class ExecutorComposer {
                     credentialsStore: environment,
                     configuration: environment
                 )
-            ])
+            ]),
+            startupTimeout: .seconds(environment.startupTimeoutSeconds)
         )
 
         let queuedJobsProvider: GitHubQueuedJobsProviding? = environment.gitHubScan.isEnabled
