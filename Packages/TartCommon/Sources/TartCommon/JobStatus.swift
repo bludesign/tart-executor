@@ -1,6 +1,6 @@
 import Foundation
 
-public struct JobStatus {
+public struct JobStatus: Sendable {
     public let inProgressJobs: Int
     public let pendingJobs: Int
     public let startedPendingJobs: Int

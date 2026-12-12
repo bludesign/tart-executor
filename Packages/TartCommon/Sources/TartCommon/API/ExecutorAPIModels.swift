@@ -154,7 +154,7 @@ public struct ExecutorDispatchResponse: Codable {
 }
 
 /// A job GitHub currently reports as queued, annotated with what this executor would do with it.
-public struct GitHubQueuedJobDTO: Codable {
+public struct GitHubQueuedJobDTO: Codable, Sendable {
     public let id: Int
     public let runId: Int
     public let name: String
@@ -209,7 +209,7 @@ public struct GitHubQueuedJobDTO: Codable {
 
 /// Response for `GET /api/v1/github/queued-jobs`. A partial scan returns `200` with `warnings`
 /// populated rather than an error, so a degraded scan is never mistaken for an empty queue.
-public struct GitHubQueuedJobsResponse: Codable {
+public struct GitHubQueuedJobsResponse: Codable, Sendable {
     public let hostname: String
     public let runnerJobs: [GitHubJobContext]?
     public let jobs: [GitHubQueuedJobDTO]

@@ -25,7 +25,8 @@ struct CitadelSSHConnection: SSHConnection {
 
     func readCommandOutput(_ command: String) async throws -> String {
         try Task.checkCancellation()
-        let output = try await client.executeCommand(command, maxResponseSize: 4_096)
+        // Select the streaming overload so stderr alone doesn't fail a successful command.
+        let output = try await client.executeCommand(command, maxResponseSize: 4_096, mergeStreams: false)
         try Task.checkCancellation()
         return String(buffer: output)
     }

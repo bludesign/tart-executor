@@ -1,5 +1,6 @@
 import Foundation
 import LoggingDomain
+import struct os.OSAllocatedUnfairLock
 import SSHDomain
 @testable import VirtualMachineData
 import VirtualMachineDomain
@@ -74,11 +75,12 @@ private enum ConfigurationFailure: LocalizedError {
 }
 
 private final class ConfigurationLogger: Logger {
-    private(set) var errors = [String]()
+    private let storage = OSAllocatedUnfairLock(initialState: [String]())
+    var errors: [String] { storage.withLock { $0 } }
 
     func info(_: String, parameters _: [String: String]?) {}
     func error(_ message: String, parameters _: [String: String]?) {
-        errors.append(message)
+        storage.withLock { $0.append(message) }
     }
 }
 

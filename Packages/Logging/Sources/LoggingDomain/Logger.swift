@@ -1,4 +1,4 @@
-public protocol Logger {
+public protocol Logger: Sendable {
     func info(_ message: String, parameters: [String: String]?)
     func error(_ message: String, parameters: [String: String]?)
 }

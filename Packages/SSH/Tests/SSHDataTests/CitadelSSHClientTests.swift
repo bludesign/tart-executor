@@ -9,6 +9,18 @@ import SSHDomain
 import XCTest
 
 final class CitadelSSHClientTests: XCTestCase {
+    func testReadCommandOutputExcludesStderr() async throws {
+        let observer = ConnectionObserver()
+        let server = try await listenForAuthentication(observer: observer)
+        defer { server.close(promise: nil) }
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .seconds(3))
+        let connection = try await client.connect(host: "127.0.0.1", username: "local", password: "test")
+        let stdout = try await connection.readCommandOutput("test-streams")
+        try await connection.close()
+        XCTAssertEqual(stdout, "stdout")
+    }
+
     func testAuthenticatedConnectionOutlivesHandshakeTimeout() async throws {
         let observer = ConnectionObserver()
         let server = try await listenForAuthentication(observer: observer)
@@ -47,11 +59,12 @@ final class CitadelSSHClientTests: XCTestCase {
                         hostKeys: [.init(ed25519Key: .init())],
                         userAuthDelegate: LoopbackAuthentication()
                     )
-                    try channel.pipeline.syncOperations.addHandler(NIOSSHHandler(
-                        role: .server(configuration),
-                        allocator: channel.allocator,
-                        inboundChildChannelInitializer: nil
-                    ))
+                    let ssh = NIOSSHHandler(role: .server(configuration), allocator: channel.allocator) { child, _ in
+                        child.eventLoop.makeCompletedFuture {
+                            try child.pipeline.syncOperations.addHandler(FixedOutputHandler())
+                        }
+                    }
+                    try channel.pipeline.syncOperations.addHandler(ssh)
                 }
             }
             .bind(host: "127.0.0.1", port: 0)
@@ -156,7 +169,9 @@ final class CitadelSSHClientTests: XCTestCase {
             defer { mach_port_deallocate(mach_task_self_, thread) }
             guard let handle = pthread_from_mach_thread_np(thread) else { return false }
             var name = [CChar](repeating: 0, count: 128)
-            return pthread_getname_np(handle, &name, name.count) == 0 && String(cString: name).lowercased().contains("nio")
+            guard pthread_getname_np(handle, &name, name.count) == 0 else { return false }
+            let bytes = name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:))
+            return String(bytes: bytes, encoding: .utf8)?.lowercased().contains("nio") == true
         }.count
     }
 }
@@ -220,6 +235,24 @@ private final class StalledPeer: ChannelInboundHandler {
 
     func channelInactive(context _: ChannelHandlerContext) {
         observer.state.withLock { $0.closed += 1 }
+    }
+}
+
+private final class FixedOutputHandler: ChannelInboundHandler {
+    typealias InboundIn = SSHChannelData
+    typealias OutboundOut = SSHChannelData
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        guard let request = event as? SSHChannelRequestEvent.ExecRequest else {
+            return context.fireUserInboundEventTriggered(event)
+        }
+        if request.wantReply { context.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil) }
+        let stderr = SSHChannelData(type: .stdErr, data: .byteBuffer(.init(string: "stderr")))
+        let stdout = SSHChannelData(type: .channel, data: .byteBuffer(.init(string: "stdout")))
+        context.write(wrapOutboundOut(stderr), promise: nil)
+        context.writeAndFlush(wrapOutboundOut(stdout), promise: nil)
+        context.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: 0), promise: nil)
+        context.close(promise: nil)
     }
 }
 

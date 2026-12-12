@@ -9,6 +9,8 @@
 
 ### Tart
 
+The standalone `tart-executor` and `tart-router` binaries require macOS 26 or later.
+
 First install Tart if not already installed on all macOS computers running VMs:
 
 ```bash
@@ -449,6 +451,19 @@ From the time a job is started to a VM being booted and ready to start that job 
 ## 👩‍💻 How can I contribute?
 
 Pull requests with bugfixes and new features are much appreciated. We are happy to review PRs and merge them once they are ready.
+
+### Building with Swift
+
+Use [Swift 6.4.3](https://www.swift.org/install/macos/) with Xcode 27.2. Swiftly reads the version from `.swift-version`. If you installed the Swift.org toolchain alongside Xcode, select it for the current shell before building.
+
+```bash
+toolchain="$HOME/Library/Developer/Toolchains/swift-$(cat .swift-version)-RELEASE.xctoolchain"
+export TOOLCHAINS="$(plutil -extract CFBundleIdentifier raw "$toolchain/Info.plist")"
+swift --version
+swift build
+```
+
+All packages use Swift tools 6.4. GitHub, VirtualMachine, RouterApp and ExecutorApp keep Swift 5 language mode until their shared state and task isolation are ready for Swift 6 concurrency checks.
 
 ### Resolving SSH dependencies
 

@@ -1,5 +1,5 @@
 {
-  "originHash" : "7261b3381c759f339a3153a53d97142152ca848f7b6625198d149a7ab1b1bde9",
+  "originHash" : "56575087e94576fe79393648f923dd6adf36a92da49b9ac5985aae87d7aefa52",
   "pins" : [
     {
       "identity" : "bluecryptor",
@@ -60,8 +60,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-log.git",
       "state" : {
-        "revision" : "c7413d967b97aae67c46452bf7645bdb7b200e8e",
-        "version" : "1.17.2"
+        "revision" : "a8e21d20ba39cdcbd148faf0ea78c7c28206449c",
+        "version" : "1.18.0"
       }
     }
   ],

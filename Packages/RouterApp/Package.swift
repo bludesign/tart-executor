@@ -1,11 +1,11 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 6.4
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
 
 let package = Package(
     name: "RouterApp",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v26)],
     products: [
         .library(name: "RouterApp", targets: [
             "RouterApp"
@@ -31,5 +31,6 @@ let package = Package(
             "RouterApp",
             .product(name: "TartCommon", package: "TartCommon")
         ])
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )
