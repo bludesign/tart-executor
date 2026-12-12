@@ -15,8 +15,9 @@ extension LifecycleTests {
         await handler.setPaused(true)
 
         let response = await handler.cancelMatching(labels: labels)
-        XCTAssertEqual(response?.cancelledCount, 1)
-        XCTAssertEqual(response?.cancelledAssignmentIds, [2])
+        XCTAssertEqual(response.confirmed, true)
+        XCTAssertEqual(response.cancelledCount, 1)
+        XCTAssertEqual(response.cancelledAssignmentIds, [2])
         try await wait { await handler.jobStatus.virtualMachines == 0 }
         let remaining = await handler.jobsSnapshot()
         XCTAssertEqual(remaining.map(\.id), [1])
@@ -55,7 +56,9 @@ extension LifecycleTests {
         let name = try XCTUnwrap(creator?.vmName)
         await store.allowIdle(false)
         let unconfirmed = await handler.cancelMatching(labels: larger)
-        XCTAssertNil(unconfirmed)
+        XCTAssertEqual(unconfirmed.confirmed, false)
+        XCTAssertFalse(unconfirmed.cancelled)
+        XCTAssertEqual(unconfirmed.cancelledAssignmentIds, [])
         let remaining = await store.names
         XCTAssertEqual(remaining, [name])
 
@@ -66,7 +69,7 @@ extension LifecycleTests {
         await handler.recordRunnerEvent(.init(jobId: 2, runnerName: name, completed: false, labels: labels))
         await store.blockIdle(false)
         let result = await cancel.value
-        XCTAssertEqual(result?.cancelledCount, 0)
+        XCTAssertEqual(result.cancelledCount, 0)
         let state = await handler.job(id: 1)?.vmState
         XCTAssertEqual(state, "running")
         await handler.cancelAll()
@@ -86,13 +89,38 @@ extension LifecycleTests {
         _ = await handler.handle(pendingJob: job(2, .inProgress), runnerName: name)
         await store.blockIdle(false)
         let result = await cancel.value
-        XCTAssertEqual(result?.cancelledCount, 1)
-        XCTAssertEqual(result?.cancelledAssignmentIds, [])
+        XCTAssertEqual(result.cancelledCount, 1)
+        XCTAssertEqual(result.cancelledAssignmentIds, [])
         let status = await handler.jobStatus
         XCTAssertEqual(status.pendingJobs, 0)
         XCTAssertEqual(status.inProgressJobs, 1)
         XCTAssertEqual(status.virtualMachines, 1)
         await handler.cancelAll()
+    }
+
+    func testPartialLabelCancellationReportsAssignmentsBeforeTheyDisappear() async throws {
+        let store = LifecycleStore()
+        let handler = handler(slots: 2, store: store)
+        for id in [1, 2] { _ = await handler.routerAdmission(job(id, .routerStart)) }
+        try await wait { await handler.jobsSnapshot().filter { $0.vmState == "ready" }.count == 2 }
+        let creator = await handler.job(id: 1)
+        let name = try XCTUnwrap(creator?.vmName)
+        await handler.recordRunnerEvent(.init(jobId: 3, runnerName: name, completed: false, labels: labels))
+        await store.allowIdle(false)
+
+        let partial = await handler.cancelMatching(labels: labels)
+        XCTAssertEqual(partial.confirmed, false)
+        XCTAssertTrue(partial.cancelled)
+        XCTAssertEqual(partial.cancelledCount, 1)
+        XCTAssertEqual(partial.cancelledAssignmentIds, [3])
+        XCTAssertNotNil(partial.error)
+        try await wait { await handler.jobStatus.virtualMachines == 1 }
+
+        await store.allowIdle(true)
+        let retry = await handler.cancelMatching(labels: labels)
+        XCTAssertEqual(retry.confirmed, true)
+        XCTAssertEqual(retry.cancelledAssignmentIds, [])
+        try await wait { await handler.jobsSnapshot().isEmpty }
     }
 
     func testRouterForceOnlyOverridesCancellationAfterSuccessfulAdmission() async throws {

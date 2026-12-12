@@ -95,6 +95,8 @@ paths:
       description: >-
         Suspends dispatch, checks executor inventory and cancels the specific job on its
         executor when necessary. Jobs sharing the same labels are unaffected.
+        After a lost reply, a retry can confirm removal of the previously targeted runner
+        using a complete fleet inventory.
       parameters:
         - $ref: "#/components/parameters/JobId"
       responses:
@@ -132,7 +134,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "502":
-          description: Matching queued jobs were removed. Unconfirmed running jobs remain suspended for a cancellation retry.
+          description: Matching queued jobs and confirmed cancellations were removed. Unconfirmed running jobs remain suspended for a retry.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -441,8 +443,8 @@ components:
           description: >-
             Re-places a tracked job and permits a previously cancelled job to run again.
             Requires the executor API token when configured. Pause, capacity, cleanup and
-            pending cancellation or delivery checks still apply. The router waits for
-            a complete executor inventory before sending a forced request.
+            pending cancellation or delivery checks still apply. The router checks the complete
+            fleet inventory on the pass that sends the request, including after a pause.
     RouterDispatchResponse:
       type: object
       required: [started, jobId, forced]

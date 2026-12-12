@@ -2,6 +2,12 @@ import FlyingFox
 import Foundation
 import TartCommon
 
+extension ExecutorJobDTO {
+    /// The executor can still own the creator's queued or running job after GitHub
+    /// assigns its VM to a different job. An active-only entry tracks just the VM.
+    var tracksCreator: Bool { state == .pending || state == .inProgress }
+}
+
 final class RouterPendingJob: Identifiable {
     /// An unassigned VM offered to the job whose runner GitHub took. It remains
     /// listed under its creator's ID on the executor.
@@ -24,9 +30,10 @@ final class RouterPendingJob: Identifiable {
     /// webhooks never set it. Pinning through `hostCanRun` reuses the normal placement loop
     /// rather than adding a second, unauthenticated path to an executor.
     let pinnedHostname: String?
-    /// Only set by an authenticated management dispatch, never copied from webhook input.
-    let force: Bool
-    var needsForceInventory: Bool
+    /// A replacement request for the same job must pass its own inventory check.
+    /// Only set by a management dispatch, never copied from webhook input.
+    let forceRequestID: UUID?
+    var force: Bool { forceRequestID != nil }
     let receivedAt = Date()
     private(set) var sentAt: Date?
     /// A transport failure can happen after admission. Block further sends until inventory
@@ -39,6 +46,8 @@ final class RouterPendingJob: Identifiable {
     var verifiedQueued: (repository: String, at: Date)?
     var delivery: Task<Bool, Never>?
     var cancellationRequested = false
+    /// Exact assignment targeted by a cancellation whose reply may have been lost.
+    var cancellationRunnerName: String?
     var lastFailedHost: String?
     /// Only raw workflow events and exact GitHub job lookups may set this binding.
     var confirmedRunnerName: String?
@@ -60,8 +69,7 @@ final class RouterPendingJob: Identifiable {
         self.headers = headers
         self.bodyData = bodyData
         self.pinnedHostname = pinnedHostname
-        self.force = force
-        needsForceInventory = force
+        forceRequestID = force ? UUID() : nil
     }
 
     func resourceRequirements(for status: TartHostStatus) -> ResourceRequirements {

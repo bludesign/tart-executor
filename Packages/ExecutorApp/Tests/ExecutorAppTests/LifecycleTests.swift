@@ -285,12 +285,23 @@ extension LifecycleTests {
         let blocked = await handler.jobStatus
         XCTAssertFalse(blocked.startupComplete)
         XCTAssertFalse(blocked.readyForMaintenance)
+        let inventory = await handler.jobsResponse()
+        XCTAssertTrue(inventory.jobs.isEmpty)
+        XCTAssertEqual(inventory.startupComplete, false)
+        _ = await handler.handle(pendingJob: job(1))
+        let filtered = await handler.jobsResponse(state: .pending)
+        XCTAssertEqual(filtered.jobs.map(\.id), [1])
+        XCTAssertEqual(filtered.startupComplete, false)
         await store.blockInventory(false)
         await sweep.value
         let finished = await handler.jobStatus
         XCTAssertTrue(finished.startupComplete)
         XCTAssertTrue(finished.paused)
         XCTAssertTrue(finished.readyForMaintenance)
+        let paused = await handler.jobsResponse()
+        XCTAssertEqual(paused.startupComplete, true)
+        XCTAssertEqual(paused.jobs.map(\.id), [1])
+        await handler.cancelAll()
     }
 
     func testFailedAndMismatchedLookupsHoldRetryUntilGitHubConfirmsQueue() async throws {

@@ -230,7 +230,7 @@ private extension GitHubActionsScanner {
             // Only replace the queue with an empty one if we finished every required
             // request. A response can use the last request and still complete the scan.
             if scanned < repositories.count { truncated = true }
-            if truncated, jobs.isEmpty, runnerJobs.isEmpty {
+            if truncated, jobs.isEmpty {
                 throw GitHubScanError.repositoryListUnavailable(warning)
             }
             warnings.append(warning)

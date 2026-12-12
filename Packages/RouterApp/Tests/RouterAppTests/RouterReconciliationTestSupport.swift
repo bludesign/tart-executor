@@ -191,7 +191,10 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
         } else if url.path.hasSuffix("/retire") {
             data = Data(#"{"accepted":true}"#.utf8)
         } else if url.path == "/api/v1/jobs/cancel", let ids = Self.state.withLock({ $0.cancelledAssignments }) {
-            data = (try? JSONEncoder.api.encode(CancelResponse(cancelled: !ids.isEmpty, cancelledAssignmentIds: ids))) ?? Data()
+            let response = CancelResponse(
+                cancelled: !ids.isEmpty, cancelledAssignmentIds: ids, confirmed: code == 409 ? false : nil
+            )
+            data = (try? JSONEncoder.api.encode(response)) ?? Data()
         } else if url.path.hasSuffix("/cancel") {
             data = Data(#"{"cancelled":true}"#.utf8)
         } else {

@@ -44,11 +44,12 @@ extension RouterJobHandler {
             }
             guard runnerLabels.isSubset(of: Set(queued.labels)) else { continue }
             guard let ownership else { continue }
-            // Pending executor work also counts as owned: it may start after backoff even
-            // when it has no VM yet. Let that executor finish provisioning or retrying it.
-            // A VM running somebody else's job no longer supplies capacity for its creator.
+            // Executor demand survives displacement. A VM-only entry follows the assignment.
             guard !ownership.values.contains(where: { runners in
-                runners.contains { ($0.assignedJobId ?? $0.id) == queued.id }
+                runners.contains { runner in
+                    runner.assignedJobId == queued.id ||
+                        (runner.id == queued.id && (runner.tracksCreator || runner.assignedJobId == nil))
+                }
             }) else { continue }
             recoveryLookups += 1
             recoveryAttemptedAt[queued.id] = Date()

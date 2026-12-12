@@ -36,6 +36,7 @@ extension RouterJobHandler {
             if job.sentToHost !== host { job.sentToHost = host }
             let borrower = jobs.values.first { $0.borrowedRunner?.matches(runner, on: host) == true }
             if let donor = borrower ?? jobs[runner.id], donor.id != job.id, donor.workflowJob.action == .queued,
+               donor.id != runner.id || !runner.tracksCreator,
                donor.reserved(runner, on: host), !donor.cancellationRequested,
                donor.sentToHost === host || donor.uncertainHost === host {
                 displace(donor, from: host, name: runnerName, assignedTo: job.id, ownership: ownership)
@@ -138,9 +139,17 @@ extension RouterJobHandler {
                 runner.assignedJobId == id || (job.confirmedRunnerName != nil && runner.vmName == job.confirmedRunnerName)
             } == true
         }
+        // A lost reply can outlive the runner. Only a previous request for this exact
+        // assignment and a complete inventory can confirm its disappearance on retry.
+        if assigned == nil, let attempted = job.cancellationRunnerName,
+           job.confirmedRunnerName == nil || job.confirmedRunnerName == attempted,
+           !inventory.values.contains(where: { runners in
+               runners.contains { $0.vmName == attempted || ($0.id == id && $0.tracksCreator) }
+           }) { return }
         guard let host = assigned ?? job.sentToHost ?? job.uncertainHost else { throw URLError(.resourceUnavailable) }
         let runners = inventory[host.hostname] ?? []
-        if let name = job.confirmedRunnerName {
+        let confirmedName = job.confirmedRunnerName
+        if let name = confirmedName {
             guard let runner = runners.first(where: { $0.vmName == name }),
                   runner.assignedJobId == nil || runner.assignedJobId == id,
                   runner.id == id || runner.vmState != nil else { throw URLError(.resourceUnavailable) }
@@ -171,10 +180,12 @@ extension RouterJobHandler {
                 return
             }
             // A legacy executor cannot distinguish a busy VM from the VM's creator.
-            if runner.assignedJobId != nil { return }
+            if runner.assignedJobId != nil && !runner.tracksCreator { return }
             guard runner.vmName == nil || runner.vmState != nil else { throw URLError(.resourceUnavailable) }
         }
         guard jobs[id] === job else { return }
+        guard job.confirmedRunnerName == confirmedName else { throw URLError(.resourceUnavailable) }
+        job.cancellationRunnerName = confirmedName ?? runners.first { $0.assignedJobId == id }?.vmName
         let data = try await Self.post(
             url: host.url.appending(path: "/api/v1/jobs/\(id)/cancel"), body: nil,
             token: executorApiToken, session: session
@@ -194,7 +205,7 @@ extension RouterJobHandler {
         let results = await broadcast(path: "/api/v1/jobs/cancel", body: body)
         let replies = results.compactMap { try? JSONDecoder.api.decode(CancelResponse.self, from: $0) }
         let assignments = Set(replies.flatMap { $0.cancelledAssignmentIds ?? [] })
-        var confirmed = replies.count == hosts.count
+        var confirmed = replies.count == hosts.count && replies.allSatisfy { $0.confirmed != false }
         var cancelled = replies.contains(where: \.cancelled)
         for job in matches where jobs[job.id] === job {
             // An idle VM or a different job with the same labels may have been
@@ -250,9 +261,12 @@ extension RouterJobHandler {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        return data
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if (200..<300).contains(http.statusCode) { return data }
+        // A label conflict can still acknowledge individual assignments. Never accept
+        // conflicts from single-job cancellation or an older executor's error-only body.
+        if http.statusCode == 409, url.path.hasSuffix("/api/v1/jobs/cancel"),
+           try JSONDecoder.api.decode(CancelResponse.self, from: data).confirmed == false { return data }
+        throw URLError(.badServerResponse)
     }
 }

@@ -65,6 +65,32 @@ final class RouterGitHubReconcilerTests: XCTestCase {
         }
     }
 
+    func testStartupCleanupOnOneExecutorBlocksFleetInventory() async throws {
+        let starting = try JSONEncoder.api.encode(ExecutorJobsResponse(jobs: [], startupComplete: false))
+        let ready = try JSONEncoder.api.encode(ExecutorJobsResponse(jobs: [], startupComplete: true))
+        ReconciliationURLProtocol.install { request in
+            (200, request.url?.host == "primary.test" ? starting : ready)
+        }
+
+        do {
+            _ = try await makeReconciler().executorJobs()
+            XCTFail("Startup cleanup must block ownership checks even when the jobs list is empty")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("primary"))
+        }
+    }
+
+    func testReadyAndLegacyExecutorsBothSupplyInventory() async throws {
+        let ready = Data(#"{"jobs":[],"startupComplete":true}"#.utf8)
+        let legacy = Data(#"{"jobs":[]}"#.utf8)
+        ReconciliationURLProtocol.install { request in
+            (200, request.url?.host == "primary.test" ? ready : legacy)
+        }
+
+        let inventory = try await makeReconciler().executorJobs()
+        XCTAssertEqual(inventory.keys.sorted(), ["primary", "secondary"])
+    }
+
     func testExactLookupRejectsMismatchedJobAndPreservesRepository() async throws {
         let wrong = Data(#"{"id":99,"repository":"owner/repo","status":"completed","labels":["tartelet","image"]}"#.utf8)
         let correct = Data(#"{"id":42,"repository":"owner/repo","status":"completed","labels":["tartelet","image"],"runnerName":"runner-42"}"#.utf8)

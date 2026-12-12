@@ -4,19 +4,19 @@ import TartCommon
 extension RouterJobHandler {
     /// Aggregate VM counts cannot identify which runner failed. Confirm the exact job is
     /// absent from the fleet before releasing a placement or retrying a lost response.
-    func reconcilePlacements(now: Date = Date()) async {
+    /// Return the exact requests checked in this pass so a forced dispatch cannot
+    /// reuse an earlier poll after waiting for capacity or a host to resume.
+    @discardableResult
+    func reconcilePlacements(now: Date = Date()) async -> Set<UUID> {
         let candidates = jobs.values.filter { job in
             !job.cancellationRequested && job.workflowJob.action == .queued &&
-                (job.needsForceInventory || job.uncertainHost != nil || job.sentToHost != nil || job.displacedRunner != nil)
+                (job.force || job.uncertainHost != nil || job.sentToHost != nil || job.displacedRunner != nil)
         }
         let inventoryStarted = Date()
-        guard !candidates.isEmpty, let ownership = await fleetInventory() else { return }
+        guard !candidates.isEmpty, let ownership = await fleetInventory() else { return [] }
         // Rotate checks so an unavailable repository cannot starve later jobs.
         for job in candidates.sorted(by: { ($0.lastPlacementCheck, $0.id) < ($1.lastPlacementCheck, $1.id) }) {
             guard jobs[job.id] === job, !job.cancellationRequested, job.workflowJob.action == .queued else { continue }
-            // A successful cancellation can leave a VM deleting on a different host.
-            // Check all hosts before the first forced delivery, even after a router restart.
-            job.needsForceInventory = false
             if let displaced = job.displacedRunner,
                ownership[displaced.host]?.contains(where: { $0.vmName == displaced.name }) == false {
                 job.displacedRunner = nil
@@ -43,11 +43,13 @@ extension RouterJobHandler {
             job.borrowedRunner = nil
             job.sentToHost = nil
         }
+        return Set(candidates.compactMap(\.forceRequestID))
     }
 
     private func reconcileAllocation(_ job: RouterPendingJob, ownership: Inventory) -> Bool {
         for host in hosts {
             guard let runner = ownership[host.hostname]?.first(where: { vm in
+                if vm.id == job.id && vm.tracksCreator { return true }
                 if let assigned = vm.assignedJobId { return assigned == job.id }
                 return job.reserved(vm, on: host)
             }) else { continue }
@@ -97,12 +99,13 @@ extension RouterJobHandler {
 
     private func needsDispatch(_ job: RouterPendingJob) -> Bool {
         jobs[job.id] === job && completedJobs[job.id] == nil && job.sentToHost == nil &&
-            !job.needsForceInventory && !job.cancellationRequested && job.uncertainHost == nil && job.workflowJob.action == .queued
+            !job.cancellationRequested && job.uncertainHost == nil && job.workflowJob.action == .queued
     }
 
-    func sendQueuedJobs() async {
+    func sendQueuedJobs(checkedForceRequests: Set<UUID>) async {
         // Recheck identity on both sides of every suspension.
         for job in jobs.values.sorted(by: { $0.receivedAt < $1.receivedAt }) where needsDispatch(job) {
+            if let request = job.forceRequestID, !checkedForceRequests.contains(request) { continue }
             await sendQueuedJob(job)
         }
     }

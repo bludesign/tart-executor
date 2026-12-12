@@ -203,7 +203,7 @@ The router automatically repairs missed webhooks, with reconciliation enabled by
 
 Each pass requests a fresh queued-job scan, checks an unknown job's exact GitHub status, and queues it through the normal resource and duplicate guards. It also checks tracked jobs with known repositories and removes records GitHub explicitly reports as completed. A missing job in a scan, failed authentication, or a failed lookup never counts as completion. Confirmed completion retires the exact assigned runner after a grace period. A separate VM created for the same job is only retired if it is still unassigned and safe to stop. Recently completed IDs are remembered so delayed webhooks cannot recreate them.
 
-Before provisioning a recovered job, the router checks every executor's job inventory. Jobs already owned by an executor are left there, including queued jobs waiting to retry VM startup. If any executor's inventory is unavailable, new recovery provisioning waits until ownership can be checked; exact status checks for tracked jobs can still run. This prevents a router restart from creating a duplicate runner on another host.
+Before provisioning a recovered job, the router checks every executor's job inventory. An executor keeps ownership of its pending jobs even when GitHub assigns their VMs to other jobs. If any executor is still cleaning up after startup or its inventory is unavailable, recovery waits for a complete inventory. Exact status checks for tracked jobs can still run.
 
 The `github.scan` settings bound the number of repositories and runs, elapsed time, and API requests. If the recent-run page is full, the scanner also checks separate queued and in-progress run pages so newer completed runs cannot hide an older stuck job. Each extra page still uses `runsPerRepository`. The scanner inspects only the first 100 jobs of a run and may miss other run states outside the recent page.
 
@@ -243,7 +243,7 @@ Send it to the router instead (`http://127.0.0.1:3251/api/v1/jobs/dispatch`) to 
 
 Pass the complete label set, including `cpu:`/`memory:` labels, unchanged. These become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards. A pause or an existing VM for that job ID still blocks dispatch.
 
-On the router, `force` can queue a previously cancelled job again, including on the same executor after cleanup. The router checks every executor for an existing VM before sending the request. When the executor requires authentication, configure `reconciliation.executorApiToken` for this override. Pause, capacity limits, unresolved delivery, cleanup and pending cancellation still block replacement.
+On the router, `force` can queue a previously cancelled job again, including on the same executor after cleanup. The router checks every executor for ownership on the scheduling pass that sends the request, even after waiting for a host to resume or capacity to open up. When the executor requires authentication, configure `reconciliation.executorApiToken` for this override. Pause, capacity limits, unresolved delivery, cleanup and pending cancellation still block replacement.
 
 ### Checking webhook ingress
 
@@ -274,7 +274,7 @@ Reserve names of the form `tart-executor-<positive job ID>-<UUID>` for temporary
 After locking the store and binding the HTTP listener, the executor removes leftovers matching
 that complete pattern. A name such as `tart-executor-base` is left alone. Startup inventory or
 deletion failures keep admission paused and trigger another attempt every 30 seconds.
-The management API stays available. Check `startupComplete` on `GET /api/v1/status`.
+The management API stays available. Check `startupComplete` on `GET /api/v1/status` or `GET /api/v1/jobs`.
 
 The executor limits provisioning and startup separately. Registration must succeed before the
 guest starts listening. A job-start hook marks the runner busy before invoking the image's
@@ -336,15 +336,17 @@ Send cancellation to the service that received the job. Use `POST /api/v1/jobs/{
 to stop a specific job. The executor uses the actual runner assignment, even if a different
 job triggered VM creation. An unidentified busy runner is protected. An executor can return
 409 if it cannot verify the assignment or idle state. A router 502 means cancellation could
-not be confirmed. The job shows `cancellationRequested: true` and dispatch for that ID stays suspended. Restore connectivity or check
-assignment, then retry the request.
+not be confirmed. The job shows `cancellationRequested: true` and dispatch for that ID stays suspended.
+Restore connectivity or check the assignment, then retry the request. If the executor's reply was
+lost, the router can use a complete fleet inventory to confirm that the targeted runner is gone.
 
 Only use `POST /api/v1/jobs/cancel` when you intend to cancel **every** job matching the
 exact label set. For assigned VMs, cancellation matches the labels of the job GitHub assigned,
 even if the runner was registered with additional labels. The router removes matching queued
 jobs and asks all executors to cancel matching runners. Executors report the assigned jobs
-they stopped in `cancelledAssignmentIds`. If the router returns 502, unconfirmed running jobs
-stay suspended for a cancellation retry. These APIs control local runner demand. Cancel the workflow in GitHub as well if it should no longer run.
+they stopped in `cancelledAssignmentIds`, including on a partial HTTP 409 response with `confirmed: false`.
+If the router returns 502, only unconfirmed running jobs stay suspended for a cancellation retry.
+These APIs control local runner demand. Cancel the workflow in GitHub as well if it should no longer run.
 
 ### Pausing an executor
 

@@ -68,9 +68,12 @@ public struct ExecutorJobDTO: Codable, Sendable {
 /// Response for `GET /api/v1/jobs`.
 public struct ExecutorJobsResponse: Codable, Sendable {
     public let jobs: [ExecutorJobDTO]
+    /// False while cleanup may still find untracked VMs. Older executors omit this field.
+    public let startupComplete: Bool?
 
-    public init(jobs: [ExecutorJobDTO]) {
+    public init(jobs: [ExecutorJobDTO], startupComplete: Bool? = nil) {
         self.jobs = jobs
+        self.startupComplete = startupComplete
     }
 }
 
@@ -97,9 +100,7 @@ public enum DispatchSkipReason: String, Codable {
 /// Request body for `POST /api/v1/jobs/dispatch`.
 public struct ExecutorDispatchRequest: Codable {
     public let id: Int
-    /// The job's GitHub labels, **verbatim**. These become the runner's `--labels`, so any
-    /// reordering, filtering, or normalisation produces a runner GitHub will not match, which
-    /// leaves the job queued while the API reports success.
+    /// The job's complete GitHub label set for runner registration via `--labels`.
     public let labels: [String]
     /// Bypasses tracking and capacity guards. Existing VMs and paused executors still block dispatch.
     public let force: Bool?

@@ -25,10 +25,11 @@ extension ExecutorJobHandler {
 
     @discardableResult
     func cancelJobsByLabels(_ labels: Set<String>) async -> Int? {
-        await cancelMatching(labels: labels)?.cancelledCount
+        let result = await cancelMatching(labels: labels)
+        return result.confirmed == true ? result.cancelledCount : nil
     }
 
-    func cancelMatching(labels: Set<String>) async -> CancelResponse? {
+    func cancelMatching(labels: Set<String>) async -> CancelResponse {
         let allocations = Array(activeJobs.keys)
         var ids = Set<Int>()
         var assignments = Set<Int>()
@@ -75,8 +76,12 @@ extension ExecutorJobHandler {
         withdrawWaitingJobs()
         pruneContexts()
         fillCapacity()
-        guard confirmed, !inProgressJobs.values.contains(where: { $0.workflowJob.labels == labels }) else { return nil }
-        return CancelResponse(cancelled: !ids.isEmpty, cancelledCount: ids.count, cancelledAssignmentIds: assignments.sorted())
+        if inProgressJobs.values.contains(where: { $0.workflowJob.labels == labels }) { confirmed = false }
+        // A stopped assignment may already be gone when the router retries a partial cancellation.
+        return CancelResponse(
+            cancelled: !ids.isEmpty, cancelledCount: ids.count, cancelledAssignmentIds: assignments.sorted(),
+            confirmed: confirmed, error: confirmed ? nil : "Could not confirm cancellation of every matching runner"
+        )
     }
 
     /// Cancel an exact assignment, or a machine that can still be proven unassigned.

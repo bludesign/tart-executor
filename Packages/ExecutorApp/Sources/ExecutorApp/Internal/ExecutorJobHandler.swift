@@ -149,6 +149,13 @@ actor ExecutorJobHandler {
         return true
     }
 
+    /// Read the inventory and its startup state in the same actor turn.
+    func jobsResponse(state: ExecutorJobState? = nil) -> ExecutorJobsResponse {
+        var jobs = jobsSnapshot()
+        if let state { jobs = jobs.filter { $0.state == state } }
+        return ExecutorJobsResponse(jobs: jobs, startupComplete: !startupPending)
+    }
+
     /// Snapshot of every job currently tracked (queued, in-progress, or with a lingering VM),
     /// one entry per job id, most-advanced state winning.
     func jobsSnapshot() -> [ExecutorJobDTO] {

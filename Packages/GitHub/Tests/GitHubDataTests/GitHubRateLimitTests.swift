@@ -142,6 +142,30 @@ final class GitHubRateLimitTests: XCTestCase {
         XCTAssertEqual(JobURLProtocol.requests.count, 5)
     }
 
+    func testThrottledScanWithUnrelatedRunnerPreservesQueue() async throws {
+        let scanner = makeScanner(scanConfiguration: .init(maxConcurrentRequests: 1))
+        await scanner.useClock(clock)
+        let repositories = #"{"total_count":2,"repositories":[{"full_name":"owner/first"},{"full_name":"owner/second"}]}"#
+        JobURLProtocol.enqueue(status: 200, body: repositories)
+        JobURLProtocol.enqueue(status: 200, body: #"{"workflow_runs":[]}"#)
+        JobURLProtocol.enqueue(status: 200, body: #"{"workflow_runs":[{"id":7,"status":"queued"}]}"#)
+        JobURLProtocol.enqueue(status: 200, body: #"{"jobs":["# + job + "]}")
+        let previous = try await scanner.queuedJobs(refresh: true)
+        XCTAssertEqual(previous.jobs.map(\.id), [42])
+
+        let running = #"{"id":43,"run_id":8,"name":"Test","status":"in_progress","labels":["image"],"runner_name":"runner-1"}"#
+        JobURLProtocol.enqueue(status: 200, body: #"{"workflow_runs":[{"id":8,"status":"in_progress"}]}"#)
+        JobURLProtocol.enqueue(status: 200, body: #"{"jobs":["# + running + "]}")
+        JobURLProtocol.enqueue(status: 429, body: "", headers: ["Retry-After": "45"])
+        for refresh in [true, false] {
+            let snapshot = try await scanner.queuedJobs(refresh: refresh)
+            XCTAssertEqual(snapshot.jobs, previous.jobs)
+            XCTAssertEqual(snapshot.scannedAt, previous.scannedAt)
+            XCTAssertTrue(snapshot.truncated)
+        }
+        XCTAssertEqual(JobURLProtocol.requests.count, 7)
+    }
+
     func testThrottledRepositoryPaginationDoesNotCachePartialList() async throws {
         let scanner = makeScanner()
         await scanner.useClock(clock)

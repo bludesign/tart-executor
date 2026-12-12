@@ -328,8 +328,8 @@ extension RouterReconciliationTests {
 extension RouterReconciliationTests {
     func executorJob(id: Int, vmName: String?, assignedJobId: Int? = nil, vmState: String? = nil) -> ExecutorJobDTO {
         ExecutorJobDTO(
-            id: id, action: .queued, state: .pending, labels: labels.sorted(), didStart: vmName != nil,
-            cpu: 7, memory: 24_576, imageName: "image", vmName: vmName,
+            id: id, action: vmName == nil ? .queued : .unknown, state: vmName == nil ? .pending : .active,
+            labels: labels.sorted(), didStart: vmName != nil, cpu: 7, memory: 24_576, imageName: "image", vmName: vmName,
             vmUUID: nil, queuedAt: Date(), startedAt: Date(), assignedJobId: assignedJobId, vmState: vmState
         )
     }

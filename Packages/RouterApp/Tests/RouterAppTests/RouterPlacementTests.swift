@@ -40,6 +40,56 @@ extension RouterReconciliationTests {
         XCTAssertEqual(try JSONDecoder.api.decode(WebhookResponse.self, from: request.body).force, true)
     }
 
+    func testForceRechecksOwnershipAfterPinnedHostResumes() async {
+        let (handler, source) = await fleet()
+        HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0, paused: true), hostname: "two.test")
+        _ = await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: "two", force: true)
+        XCTAssertTrue(deliveryRequests.isEmpty)
+
+        // The first inventory was empty. The resumed host must wait for a fresh one.
+        await source.setOwnership(["two": []])
+        HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0), hostname: "two.test")
+        await handler.updateStatus()
+        XCTAssertTrue(deliveryRequests.isEmpty)
+
+        await source.setOwnership(["one": [smallRunner(1)], "two": []])
+        await handler.updateStatus()
+        let job = await handler.job(id: 1)
+        XCTAssertEqual(job?.sentToHost, "one")
+        XCTAssertTrue(deliveryRequests.isEmpty)
+    }
+
+    private var displacedPendingJob: ExecutorJobDTO {
+        ExecutorJobDTO(
+            id: 1, action: .queued, state: .pending, labels: smallJobLabels.sorted(), didStart: false,
+            cpu: 2, memory: 4_096, imageName: "image", vmName: "vm-1", vmUUID: nil,
+            queuedAt: Date(), startedAt: Date(), assignedJobId: 2, vmState: "running"
+        )
+    }
+
+    func testRecoveryLeavesDisplacedPendingJobAndAssignmentOnExecutor() async {
+        let source = StubReconciler(snapshot: snapshot(jobs: [queuedJob(id: 1), queuedJob(id: 2)]))
+        let handler = await makeHandler(reconciler: source, hosts: [makeHost(hostname: "one"), makeHost(hostname: "two")])
+        await source.setOwnership(["one": [displacedPendingJob], "two": []])
+        for id in [1, 2] { await source.setStatus(jobStatus(id: id)) }
+
+        await handler.reconcileGitHubJobs()
+
+        let jobs = await handler.jobsSnapshot()
+        XCTAssertTrue(jobs.isEmpty)
+        XCTAssertTrue(deliveryRequests.isEmpty)
+    }
+
+    func testForceRespectsPendingCreatorEvenWhenAnotherJobTookItsVM() async {
+        let (handler, source) = await fleet()
+        await source.setOwnership(["one": [displacedPendingJob], "two": []])
+        _ = await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: "two", force: true)
+        await handler.handleJob(job: pendingJob(id: 2, action: .inProgress), runnerName: "vm-1")
+        let job = await handler.job(id: 1)
+        XCTAssertEqual(job?.sentToHost, "one")
+        XCTAssertTrue(deliveryRequests.isEmpty)
+    }
+
     private func smallRunner(_ id: Int, assigned: Int? = nil) -> ExecutorJobDTO {
         ExecutorJobDTO(
             id: id, action: .unknown, state: .active, labels: smallJobLabels.sorted(), didStart: true,

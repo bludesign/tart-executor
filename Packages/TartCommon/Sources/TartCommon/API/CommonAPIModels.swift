@@ -43,11 +43,19 @@ public struct CancelResponse: Codable, Sendable {
 
     /// Exact assignments stopped during label cancellation, excluding idle VMs and queued demand.
     public let cancelledAssignmentIds: [Int]?
+    /// False when some matching runners could not be verified. Older executors omit this field.
+    public let confirmed: Bool?
+    public let error: String?
 
-    public init(cancelled: Bool, cancelledCount: Int? = nil, cancelledAssignmentIds: [Int]? = nil) {
+    public init(
+        cancelled: Bool, cancelledCount: Int? = nil, cancelledAssignmentIds: [Int]? = nil,
+        confirmed: Bool? = nil, error: String? = nil
+    ) {
         self.cancelled = cancelled
         self.cancelledCount = cancelledCount
         self.cancelledAssignmentIds = cancelledAssignmentIds
+        self.confirmed = confirmed
+        self.error = error
     }
 }
 

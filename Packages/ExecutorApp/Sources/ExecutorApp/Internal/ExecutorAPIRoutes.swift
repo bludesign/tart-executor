@@ -89,14 +89,12 @@ extension ExecutorServer {
         await server.appendRoute("GET /api/v1/jobs") { [weak self] request in
             guard let self else { return .init(statusCode: .badGateway) }
             if let denied = authorizationFailure(for: request) { return denied }
-            var jobs = await jobHandler.jobsSnapshot()
-            if let stateValue = request.query["state"] {
-                guard let state = ExecutorJobState(rawValue: stateValue) else {
-                    return .jsonError("Invalid state filter", statusCode: .badRequest)
-                }
-                jobs = jobs.filter { $0.state == state }
+            let stateValue = request.query["state"]
+            let state = stateValue.flatMap(ExecutorJobState.init(rawValue:))
+            if stateValue != nil && state == nil {
+                return .jsonError("Invalid state filter", statusCode: .badRequest)
             }
-            return .json(ExecutorJobsResponse(jobs: jobs), encoder: apiEncoder)
+            return .json(await jobHandler.jobsResponse(state: state), encoder: apiEncoder)
         }
 
         await server.appendRoute("GET /api/v1/jobs/:id") { [weak self] request in
@@ -143,10 +141,8 @@ extension ExecutorServer {
             do {
                 let bodyData = try await request.bodyData
                 let cancelRequest = try apiDecoder.decode(CancelJobsRequest.self, from: bodyData)
-                guard let response = await jobHandler.cancelMatching(labels: cancelRequest.labels) else {
-                    return .jsonError("Could not confirm cancellation of every matching runner", statusCode: .conflict)
-                }
-                return .json(response, encoder: apiEncoder)
+                let response = await jobHandler.cancelMatching(labels: cancelRequest.labels)
+                return .json(response, statusCode: response.confirmed == true ? .ok : .conflict, encoder: apiEncoder)
             } catch {
                 return .jsonError("Invalid request body", statusCode: .badRequest)
             }

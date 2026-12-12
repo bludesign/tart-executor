@@ -195,7 +195,10 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409":
-          description: The executor could not verify every matching assignment or idle runner. Some cancellations may have succeeded.
+          description: The executor could not verify every matching runner. The response lists assignments it did stop.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CancelResponse" }
   /jobs/cancel-all:
     post:
       tags: [Jobs]
@@ -639,6 +642,9 @@ components:
       type: object
       required: [jobs]
       properties:
+        startupComplete:
+          type: boolean
+          description: False while startup cleanup can still find VMs missing from this inventory. Older executors omit this field.
         jobs:
           type: array
           items: { $ref: "#/components/schemas/ExecutorJobDTO" }
@@ -697,6 +703,12 @@ components:
       properties:
         cancelled: { type: boolean }
         cancelledCount: { type: [integer, "null"] }
+        confirmed:
+          type: boolean
+          description: For label cancellation, false if any matching runner could not be verified. Confirmed IDs still apply.
+        error:
+          type: string
+          description: Explanation of an incomplete label cancellation.
         cancelledAssignmentIds:
           type: array
           description: IDs of assigned jobs asked to stop by label cancellation. Excludes queued jobs and idle runners.
