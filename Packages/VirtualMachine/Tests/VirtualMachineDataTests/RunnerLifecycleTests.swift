@@ -97,9 +97,18 @@ final class RunnerLifecycleTests: XCTestCase {
     }
 
     func testCachedArchiveExtractsAndRunsCustomHooksWithLiteralArguments() async throws {
+        try await exerciseRunnerSetup(preinstalled: false)
+    }
+
+    func testPreinstalledRunnerKeepsItsImageHookAndOtherEnvironmentSettings() async throws {
+        try await exerciseRunnerSetup(preinstalled: true)
+    }
+
+    private func exerciseRunnerSetup(preinstalled: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let state = directory.appendingPathComponent(".tartelet")
-        let fixtures = directory.appendingPathComponent("fixture")
+        let runner = directory.appendingPathComponent("actions-runner")
+        let fixtures = preinstalled ? runner : directory.appendingPathComponent("fixture")
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
@@ -109,12 +118,20 @@ final class RunnerLifecycleTests: XCTestCase {
         }
         try script(#"printf '%s\n' "$@" > "$HOME/args""#, fixtures.appendingPathComponent("config.sh"))
         try script(#""$ACTIONS_RUNNER_HOOK_JOB_STARTED""#, fixtures.appendingPathComponent("run.sh"))
-        try script(#"touch "$HOME/ran-hook""#, state.appendingPathComponent("pre-run.sh"))
+        let imageHook = directory.appendingPathComponent("image hook=$example.sh")
+        try script(#"test -f "$HOME/.tartelet/busy" && touch "$HOME/ran-image-hook""#, imageHook)
+        try """
+        OTHER=retained
+        ACTIONS_RUNNER_HOOK_JOB_STARTED=\(imageHook.path)
+        """.write(to: fixtures.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
         try Data().write(to: state.appendingPathComponent("activate"))
         let shell = ProcessShell()
-        _ = try await shell.runExecutable(atPath: "/usr/bin/tar", withArguments: [
-            "czf", directory.appendingPathComponent("actions-runner.tar.gz").path, "-C", fixtures.path, "."
-        ])
+        if !preinstalled {
+            try script(#"touch "$HOME/ran-hook""#, state.appendingPathComponent("pre-run.sh"))
+            _ = try await shell.runExecutable(atPath: "/usr/bin/tar", withArguments: [
+                "czf", directory.appendingPathComponent("actions-runner.tar.gz").path, "-C", fixtures.path, "."
+            ])
+        }
         let handler = makeHandler()
         let labels = "title's label $HOME"
         let url = try XCTUnwrap(URL(string: "https://example.invalid"))
@@ -129,9 +146,84 @@ final class RunnerLifecycleTests: XCTestCase {
         )
         let args = try String(contentsOf: directory.appendingPathComponent("args"), encoding: .utf8)
         XCTAssertTrue(args.components(separatedBy: "\n").contains(labels))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("ran-hook").path))
+        let environment = try String(contentsOf: runner.appendingPathComponent(".env"), encoding: .utf8)
+        XCTAssertTrue(environment.contains("OTHER=retained"))
+        XCTAssertEqual(environment.split(separator: "\n").filter { $0.hasPrefix("ACTIONS_RUNNER_HOOK_JOB_STARTED=") }.count, 1)
+        XCTAssertEqual(FileManager.default.fileExists(atPath: directory.appendingPathComponent("ran-hook").path), !preinstalled)
+        XCTAssertEqual(FileManager.default.fileExists(atPath: directory.appendingPathComponent("ran-image-hook").path), preinstalled)
         XCTAssertTrue(FileManager.default.fileExists(atPath: state.appendingPathComponent("busy").path))
         XCTAssertEqual(try String(contentsOf: state.appendingPathComponent("registered"), encoding: .utf8), "vm")
+    }
+
+    func testIdleRetirementQuiescesListenerAndResumesItOnFailureOrAbandonment() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let state = directory.appendingPathComponent(".tartelet")
+        let bin = directory.appendingPathComponent("actions-runner/bin")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data("vm".utf8).write(to: state.appendingPathComponent("registered"))
+        let listener = Process()
+        listener.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        listener.arguments = ["20"]
+        try FileManager.default.createSymbolicLink(
+            at: bin.appendingPathComponent("Runner.Listener"), withDestinationURL: try XCTUnwrap(listener.executableURL)
+        )
+        try listener.run()
+        let pid = listener.processIdentifier
+        defer {
+            kill(pid, SIGCONT)
+            listener.terminate()
+        }
+        // Limit discovery to the test child. Deliver a worker or a lookup error
+        // only after the actual SIGSTOP, between the two activity checks.
+        let probe = directory.appendingPathComponent("pgrep")
+        try #"""
+        #!/bin/sh
+        case "$*" in
+          *Listener*) echo "$TEST_PID"; exit 0 ;;
+          *Worker*)
+            case "$(ps -p "$TEST_PID" -o stat=)" in
+              T*) touch "$HOME/rechecked"; exit "$TEST_WORKER_STATUS" ;;
+            esac ;;
+        esac
+        exit 1
+        """#.write(to: probe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: probe.path)
+        let shell = ProcessShell()
+        func stopped() async throws -> Bool {
+            try await shell.runExecutable(atPath: "/bin/ps", withArguments: ["-p", String(pid), "-o", "stat="]).hasPrefix("T")
+        }
+        func check(_ name: String, workerStatus: Int) async throws -> String {
+            let command = makeHandler().idleCheckScript(name: name).replacingOccurrences(of: "sleep 30", with: "sleep 1")
+            return try await shell.runExecutable(
+                atPath: "/bin/zsh", withArguments: ["-f", "-c", command],
+                environment: ["HOME": directory.path, "PATH": "\(directory.path):/usr/bin:/bin",
+                              "TEST_PID": String(pid), "TEST_WORKER_STATUS": String(workerStatus)]
+            )
+        }
+
+        let wrongOwner = try await check("other", workerStatus: 1)
+        XCTAssertEqual(wrongOwner, "")
+        let rechecked = directory.appendingPathComponent("rechecked")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rechecked.path))
+        for status in [0, 2] {
+            let result = try await check("vm", workerStatus: status)
+            XCTAssertEqual(result, "")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: rechecked.path))
+            try FileManager.default.removeItem(at: rechecked)
+            let suspended = try await stopped()
+            XCTAssertFalse(suspended)
+        }
+        let idle = try await check("vm", workerStatus: 1)
+        XCTAssertEqual(idle, "vm")
+        let suspended = try await stopped()
+        XCTAssertTrue(suspended)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while try await stopped() {
+            guard ContinuousClock.now < deadline else { return XCTFail("Listener stayed suspended after the guest deadline") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     private func makeHandler() -> GitHubActionsRunnerSSHConnectionHandler {

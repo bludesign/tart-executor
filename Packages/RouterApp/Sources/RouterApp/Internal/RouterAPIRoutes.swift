@@ -102,7 +102,7 @@ extension RouterServer {
                 let cancelRequest = try apiDecoder.decode(CancelJobsRequest.self, from: bodyData)
                 guard !cancelRequest.labels.isEmpty else { return .jsonError("Missing labels", statusCode: .badRequest) }
                 guard let cancelled = await jobHandler.cancelJobsWithLabels(cancelRequest.labels) else {
-                    return .jsonError("Matching jobs removed from router queue. Some executor cancellations could not be confirmed.", statusCode: .badGateway)
+                    return .jsonError("Matching queued jobs removed. Check unconfirmed assignments and retry cancellation.", statusCode: .badGateway)
                 }
                 return .json(CancelResponse(cancelled: cancelled), encoder: apiEncoder)
             } catch {

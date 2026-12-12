@@ -3,6 +3,18 @@ import Foundation
 import TartCommon
 
 final class RouterPendingJob: Identifiable {
+    /// An unassigned VM offered to the job whose runner GitHub took. It remains
+    /// listed under its creator's ID on the executor.
+    struct BorrowedRunner {
+        let host: TartHost
+        let name: String
+        let creatorID: Int
+
+        func matches(_ vm: ExecutorJobDTO, on host: TartHost) -> Bool {
+            self.host === host && vm.id == creatorID && vm.vmName == name
+        }
+    }
+
     let id: Int
     var workflowJob: WorkflowJob
     var repository: String?
@@ -12,12 +24,19 @@ final class RouterPendingJob: Identifiable {
     /// webhooks never set it. Pinning through `hostCanRun` reuses the normal placement loop
     /// rather than adding a second, unauthenticated path to an executor.
     let pinnedHostname: String?
+    /// Only set by an authenticated management dispatch, never copied from webhook input.
+    let force: Bool
+    var needsForceInventory: Bool
     let receivedAt = Date()
     private(set) var sentAt: Date?
     /// A transport failure can happen after admission. Block further sends until inventory
     /// confirms whether this host created the runner.
     var uncertainHost: TartHost?
-    var missingSince: Date?
+    var missingSince: Date? {
+        didSet { verifiedQueued = nil }
+    }
+    var lastPlacementCheck = Date.distantPast
+    var verifiedQueued: (repository: String, at: Date)?
     var delivery: Task<Bool, Never>?
     var cancellationRequested = false
     var lastFailedHost: String?
@@ -25,6 +44,7 @@ final class RouterPendingJob: Identifiable {
     var confirmedRunnerName: String?
     /// This creator's VM is busy with another job. Don't mistake it for a new placement.
     var displacedRunner: (host: String, name: String)?
+    var borrowedRunner: BorrowedRunner?
     var sentToHost: TartHost? {
         didSet {
             uncertainHost = nil
@@ -33,13 +53,15 @@ final class RouterPendingJob: Identifiable {
         }
     }
 
-    init(workflowJob: WorkflowJob, headers: [HTTPHeader: String], bodyData: Data, pinnedHostname: String?, repository: String? = nil) {
+    init(workflowJob: WorkflowJob, headers: [HTTPHeader: String], bodyData: Data, pinnedHostname: String?, repository: String? = nil, force: Bool = false) {
         self.id = workflowJob.id
         self.workflowJob = workflowJob
         self.repository = repository
         self.headers = headers
         self.bodyData = bodyData
         self.pinnedHostname = pinnedHostname
+        self.force = force
+        needsForceInventory = force
     }
 
     func resourceRequirements(for status: TartHostStatus) -> ResourceRequirements {
@@ -47,6 +69,12 @@ final class RouterPendingJob: Identifiable {
             cpu: workflowJob.cpu ?? status.defaultCpu,
             memory: workflowJob.memory ?? status.defaultMemory
         )
+    }
+
+    func reserved(_ vm: ExecutorJobDTO, on host: TartHost) -> Bool {
+        if let borrowedRunner { return borrowedRunner.matches(vm, on: host) }
+        if let displacedRunner, displacedRunner.host == host.hostname, displacedRunner.name == vm.vmName { return false }
+        return vm.id == id
     }
 
     func hostCanRun(_ host: TartHost, requirements: ResourceRequirements) -> Bool {

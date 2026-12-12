@@ -12,6 +12,7 @@ final class ProcessExecution: @unchecked Sendable {
     private var output = Data()
     private var cancelled = false
     private var readError: Error?
+    private var terminationStatus: Int32?
 
     func run(path: String, arguments: [String], environment: [String: String]) async throws -> (Int32, Data) {
         try Task.checkCancellation()
@@ -29,8 +30,8 @@ final class ProcessExecution: @unchecked Sendable {
                 self.process.standardOutput = self.pipe
                 self.process.terminationHandler = { process in
                     self.queue.async {
-                        self.drainOutput(finishing: true)
-                        self.finish(status: process.terminationStatus)
+                        self.terminationStatus = process.terminationStatus
+                        self.finishIfReady()
                     }
                 }
                 do {
@@ -47,6 +48,7 @@ final class ProcessExecution: @unchecked Sendable {
         queue.async {
             self.cancelled = true
             self.terminate()
+            self.finishIfReady()
         }
     }
 
@@ -73,32 +75,37 @@ final class ProcessExecution: @unchecked Sendable {
         source.resume()
     }
 
-    private func drainOutput(finishing: Bool = false) {
+    private func drainOutput() {
         guard reader != nil else { return }
         let descriptor = pipe.fileHandleForReading.fileDescriptor
         var buffer = [UInt8](repeating: 0, count: 32_768)
-        // Yield to cancellation for a continuously writing subprocess. Once the
-        // process exits, consume any final buffered output before resuming its caller.
+        // Yield to cancellation for a continuously writing subprocess.
         var reads = 0
-        while finishing || reads < 8 {
+        while reads < 8 {
             let count = read(descriptor, &buffer, buffer.count)
             if count > 0 {
                 reads += 1
                 output.append(buffer, count: count)
-            } else if count == 0 {
-                reader?.cancel()
-                reader = nil
-                return
-            } else if errno != EINTR {
-                if errno != EAGAIN {
-                    readError = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    reader?.cancel()
-                    reader = nil
-                    terminate()
-                }
-                return
+                continue
             }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN { return }
+                readError = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                terminate()
+            }
+            reader?.cancel()
+            reader = nil
+            finishIfReady()
+            return
         }
+    }
+
+    private func finishIfReady() {
+        // Descendants can keep stdout open after the direct child exits. Cancellation
+        // still waits for that child to be reaped, but may abandon the pipe.
+        guard let terminationStatus, reader == nil || cancelled else { return }
+        finish(status: terminationStatus)
     }
 
     private func finish(status: Int32 = 0, error: Error? = nil) {

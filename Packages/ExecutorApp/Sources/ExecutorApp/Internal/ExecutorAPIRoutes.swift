@@ -143,8 +143,10 @@ extension ExecutorServer {
             do {
                 let bodyData = try await request.bodyData
                 let cancelRequest = try apiDecoder.decode(CancelJobsRequest.self, from: bodyData)
-                let count = await jobHandler.cancelJobsByLabels(cancelRequest.labels)
-                return .json(CancelResponse(cancelled: count > 0, cancelledCount: count), encoder: apiEncoder)
+                guard let response = await jobHandler.cancelMatching(labels: cancelRequest.labels) else {
+                    return .jsonError("Could not confirm cancellation of every matching runner", statusCode: .conflict)
+                }
+                return .json(response, encoder: apiEncoder)
             } catch {
                 return .jsonError("Invalid request body", statusCode: .badRequest)
             }

@@ -37,13 +37,17 @@ public struct CancelJobsRequest: Codable {
 }
 
 /// Response for the management API cancel endpoints.
-public struct CancelResponse: Codable {
+public struct CancelResponse: Codable, Sendable {
     public let cancelled: Bool
     public let cancelledCount: Int?
 
-    public init(cancelled: Bool, cancelledCount: Int? = nil) {
+    /// Exact assignments stopped during label cancellation, excluding idle VMs and queued demand.
+    public let cancelledAssignmentIds: [Int]?
+
+    public init(cancelled: Bool, cancelledCount: Int? = nil, cancelledAssignmentIds: [Int]? = nil) {
         self.cancelled = cancelled
         self.cancelledCount = cancelledCount
+        self.cancelledAssignmentIds = cancelledAssignmentIds
     }
 }
 
@@ -61,10 +65,13 @@ public struct RunnerEvent: Codable, Sendable {
     public let jobId: Int
     public let runnerName: String
     public let completed: Bool
+    /// The assigned job can require only a subset of the registered runner's labels.
+    public let labels: Set<String>?
 
-    public init(jobId: Int, runnerName: String, completed: Bool) {
+    public init(jobId: Int, runnerName: String, completed: Bool, labels: Set<String>? = nil) {
         self.jobId = jobId
         self.runnerName = runnerName
         self.completed = completed
+        self.labels = labels
     }
 }

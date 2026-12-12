@@ -14,28 +14,69 @@ extension ExecutorJobHandler {
     }
 
     func cancelAll() {
-        _ = cancelMatching(labels: nil)
-    }
-
-    @discardableResult
-    func cancelJobsByLabels(_ labels: Set<String>) -> Int {
-        cancelMatching(labels: labels)
-    }
-
-    private func cancelMatching(labels: Set<String>?) -> Int {
-        var ids = Set<Int>()
-        for job in Array(pendingJobs.values) + Array(inProgressJobs.values)
-        where labels == nil || job.workflowJob.labels == labels {
-            ids.insert(job.id)
-        }
-        for (uuid, vm) in activeJobs where labels == nil || vm.labels == labels {
+        var ids = Set(pendingJobs.keys).union(inProgressJobs.keys)
+        for (uuid, vm) in activeJobs {
             ids.insert(vm.assignedJobId ?? vm.jobId)
             stop(uuid)
         }
         for id in ids { dropDemand(id) }
         pruneContexts()
+    }
+
+    @discardableResult
+    func cancelJobsByLabels(_ labels: Set<String>) async -> Int? {
+        await cancelMatching(labels: labels)?.cancelledCount
+    }
+
+    func cancelMatching(labels: Set<String>) async -> CancelResponse? {
+        let allocations = Array(activeJobs.keys)
+        var ids = Set<Int>()
+        var assignments = Set<Int>()
+        var confirmed = true
+        let pending = pendingJobs.values.filter { $0.workflowJob.labels == labels }
+        func withdrawWaitingJobs() {
+            for job in pending where pendingJobs[job.id] === job && !job.didStart {
+                ids.insert(job.id)
+                dropDemand(job.id)
+            }
+        }
+        // Withdraw waiting work before an idle probe can suspend and free a slot.
+        withdrawWaitingJobs()
+        for uuid in allocations {
+            guard let vm = activeJobs[uuid] else { continue }
+            if vm.assignedJobId == nil {
+                guard vm.labels == labels else { continue }
+                let owner = pendingJobs.values.first { $0.reservation == uuid }?.id ?? vm.jobId
+                let retiring = vm.state == .stopping || vm.state == .cleanupFailed
+                let idle = retiring ? false : await canStopUnassigned(uuid, for: owner)
+                if retiring || idle {
+                    stop(uuid)
+                    // A spare can outlive its creator's assignment to a different VM.
+                    if let running = inProgressJobs[owner], running.workflowJob.labels != labels { continue }
+                    ids.insert(owner)
+                    dropDemand(owner)
+                    continue
+                }
+            }
+            // Assignment can change during the probe. A compatible runner can accept
+            // jobs requiring fewer labels than those registered by the creator.
+            guard let current = activeJobs[uuid] else { continue }
+            guard let assigned = current.assignedJobId else {
+                confirmed = false
+                continue
+            }
+            guard current.assignedLabels == labels else { continue }
+            stop(uuid)
+            assignments.insert(assigned)
+            ids.insert(assigned)
+            dropDemand(assigned)
+        }
+        // Another assignment may have displaced a reservation during the probe.
+        withdrawWaitingJobs()
+        pruneContexts()
         fillCapacity()
-        return ids.count
+        guard confirmed, !inProgressJobs.values.contains(where: { $0.workflowJob.labels == labels }) else { return nil }
+        return CancelResponse(cancelled: !ids.isEmpty, cancelledCount: ids.count, cancelledAssignmentIds: assignments.sorted())
     }
 
     /// Cancel an exact assignment, or a machine that can still be proven unassigned.
@@ -109,8 +150,11 @@ extension ExecutorJobHandler {
     private func canStopUnassigned(_ uuid: UUID, for id: Int) async -> Bool {
         guard let vm = activeJobs[uuid], vm.assignedJobId == nil else { return false }
         if vm.state == .provisioning || vm.state == .booting || vm.state == .registering { return true }
+        // The guest resumes its listener if retirement fails. An actor delayed while
+        // awaiting SSH must not act on a reply after the idle check expires.
+        let deadline = ContinuousClock.now.advanced(by: VirtualMachineIdleCheck.timeout)
         guard vm.state == .ready || vm.state == .activityUnknown,
-              await vm.machine?.confirmIdle() == true, !Task.isCancelled,
+              await vm.machine?.confirmIdle() == true, !Task.isCancelled, ContinuousClock.now < deadline,
               let current = activeJobs[uuid], current.assignedJobId == nil,
               current.state == .ready || current.state == .activityUnknown,
               !pendingJobs.values.contains(where: { $0.reservation == uuid && $0.id != id }) else { return false }

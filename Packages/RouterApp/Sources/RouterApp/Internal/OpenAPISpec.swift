@@ -137,7 +137,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "502":
-          description: Matching jobs were removed from the router queue but some executors did not confirm cancellation.
+          description: Matching queued jobs were removed. Unconfirmed running jobs remain suspended for a cancellation retry.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -444,10 +444,10 @@ components:
         force:
           type: [boolean, "null"]
           description: >-
-            Re-places a job the router already tracks, clearing its host attribution. Only set
-            this once you have confirmed no executor holds a virtual machine for this job id —
-            the executors' duplicate guards are per-host and cannot see each other, so forcing a
-            job that is genuinely running elsewhere can start a second machine for it.
+            Re-places a tracked job and permits a previously cancelled job to run again.
+            Requires the executor API token when configured. Pause, capacity, cleanup and
+            pending cancellation or delivery checks still apply. The router waits for
+            a complete executor inventory before sending a forced request.
     RouterDispatchResponse:
       type: object
       required: [started, jobId, forced]

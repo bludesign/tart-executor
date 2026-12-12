@@ -23,15 +23,15 @@ extension ExecutorJobHandler {
 
     enum RouterAdmission { case accepted, cleaningUp, rejected }
 
-    func routerAdmission(_ job: ExecutorPendingJob) -> RouterAdmission {
+    func routerAdmission(_ job: ExecutorPendingJob, force: Bool = false) -> RouterAdmission {
         if activeJobs.values.contains(where: { vm in
             (vm.assignedJobId ?? vm.jobId) == job.id && (vm.state == .stopping || vm.state == .cleanupFailed)
         }) { return .cleaningUp }
-        return handle(pendingJob: job) ? .accepted : .rejected
+        return handle(pendingJob: job, forceRouterAdmission: force) ? .accepted : .rejected
     }
 
-    func handleRouterStart(pendingJob: ExecutorPendingJob) -> Bool {
-        guard !isTerminal(pendingJob.id) else { return false }
+    func handleRouterStart(pendingJob: ExecutorPendingJob, force: Bool) -> Bool {
+        guard force || !isTerminal(pendingJob.id) else { return false }
         if let existing = activeJobs.values.first(where: { $0.jobId == pendingJob.id }) {
             // A runner already assigned to another job cannot satisfy this dispatch.
             return (existing.assignedJobId == nil || existing.assignedJobId == pendingJob.id)
@@ -40,6 +40,8 @@ extension ExecutorJobHandler {
         if pendingJobs[pendingJob.id] != nil || inProgressJobs[pendingJob.id] != nil ||
             activeJobs.values.contains(where: { $0.assignedJobId == pendingJob.id }) { return true }
         guard !paused, hasVirtualMachineSlot, hasResources(for: pendingJob) else { return false }
+        // A rejected override must leave the cancellation in effect for ordinary deliveries.
+        terminalJobs[pendingJob.id] = nil
         start(pendingJob: pendingJob)
         return true
     }
@@ -60,7 +62,7 @@ extension ExecutorJobHandler {
         let previous = pendingJobs.removeValue(forKey: id)?.reservation
         inProgressJobs[id] = pendingJob
         if let runnerName {
-            applyRunnerEvent(.init(jobId: id, runnerName: runnerName, completed: false))
+            applyRunnerEvent(.init(jobId: id, runnerName: runnerName, completed: false, labels: pendingJob.workflowJob.labels))
             if let previous, activeJobs[previous]?.vmName != runnerName {
                 offerSpareMachine(previous)
             }
@@ -75,7 +77,7 @@ extension ExecutorJobHandler {
         let previous = pendingJobs.removeValue(forKey: id)?.reservation
         inProgressJobs[id] = nil
         if let runnerName {
-            applyRunnerEvent(.init(jobId: id, runnerName: runnerName, completed: true))
+            applyRunnerEvent(.init(jobId: id, runnerName: runnerName, completed: true, labels: pendingJob.workflowJob.labels))
         } else if let assigned = activeJobs.first(where: { $0.value.assignedJobId == id }) {
             applyRunnerEvent(.init(jobId: id, runnerName: assigned.value.vmName, completed: true))
         }
@@ -101,6 +103,9 @@ extension ExecutorJobHandler {
               !vm.completedAssignment else { return }
         vm.idleTask?.cancel()
         activeJobs[uuid]?.assignedJobId = event.jobId
+        activeJobs[uuid]?.assignedLabels = event.labels ?? vm.assignedLabels
+            ?? inProgressJobs[event.jobId]?.workflowJob.labels ?? pendingJobs[event.jobId]?.workflowJob.labels
+            ?? (event.jobId == vm.jobId ? vm.labels : nil)
         activeJobs[uuid]?.state = .running
         activeJobs[uuid]?.completedAssignment = event.completed
         for pending in pendingJobs.values where pending.reservation == uuid && pending.id != event.jobId {

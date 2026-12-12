@@ -31,6 +31,29 @@ final class ProcessShellTests: XCTestCase {
         XCTAssertEqual(output.utf8.count, 1_048_576)
     }
 
+    func testDelayedOutputFromDescendantIsCapturedAfterShellExits() async throws {
+        let output = try await ProcessShell().runExecutable(
+            atPath: "/bin/sh", withArguments: ["-c", "echo first; (/bin/sleep 0.2; echo second) &"]
+        )
+        XCTAssertEqual(output, "first\nsecond\n")
+    }
+
+    func testCancellationWhileDescendantKeepsOutputOpen() async throws {
+        let operation = Task {
+            try await ProcessShell().runExecutable(
+                atPath: "/bin/sh", withArguments: ["-c", "/bin/sleep 3 2>/dev/null &"]
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let began = ContinuousClock.now
+        operation.cancel()
+        do {
+            _ = try await operation.value
+            XCTFail("Unexpected success")
+        } catch is CancellationError {}
+        XCTAssertLessThan(began.duration(to: .now), .seconds(1))
+    }
+
     func testNonzeroExitIncludesOutput() async {
         do {
             _ = try await ProcessShell().runExecutable(atPath: "/bin/sh", withArguments: ["-c", "echo failed; exit 12"])

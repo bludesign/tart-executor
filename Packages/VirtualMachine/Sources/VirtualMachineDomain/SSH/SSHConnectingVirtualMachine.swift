@@ -102,6 +102,7 @@ public final class SSHConnectingVirtualMachine<SSHClientType: SSHClient>: Virtua
     }
 
     public func confirmIdle() async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: VirtualMachineIdleCheck.timeout)
         guard !Task.isCancelled, let useARP = await boot.beginIdleCheck() else { return false }
         // A pending NIO handshake might ignore cancellation. Return an inconclusive
         // answer at the deadline, but never pile up probes while the first one closes.
@@ -111,7 +112,7 @@ public final class SSHConnectingVirtualMachine<SSHClientType: SSHClient>: Virtua
             continuation.yield(await boot.finishIdleCheck(idle))
         }
         let timer = Task {
-            try await Task.sleep(for: .seconds(10))
+            try await Task.sleep(until: deadline, clock: .continuous)
             continuation.finish()
         }
         defer {
@@ -120,7 +121,7 @@ public final class SSHConnectingVirtualMachine<SSHClientType: SSHClient>: Virtua
             continuation.finish()
         }
         var iterator = answers.makeAsyncIterator()
-        return await iterator.next() == true && !Task.isCancelled
+        return await iterator.next() == true && !Task.isCancelled && ContinuousClock.now < deadline
     }
 
     public func clone(named newName: String, isInsecure: Bool) async throws -> VirtualMachine {

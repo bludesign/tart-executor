@@ -178,6 +178,7 @@ paths:
     post:
       tags: [Jobs]
       summary: Cancel jobs by label set
+      description: For an assigned VM, match the exact labels of the running job, which can differ from the VM's registered labels.
       requestBody:
         required: true
         content:
@@ -193,6 +194,8 @@ paths:
                 $ref: "#/components/schemas/CancelResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: The executor could not verify every matching assignment or idle runner. Some cancellations may have succeeded.
   /jobs/cancel-all:
     post:
       tags: [Jobs]
@@ -263,6 +266,11 @@ paths:
                 jobId: { type: integer, minimum: 1 }
                 runnerName: { type: string, minLength: 1 }
                 completed: { type: boolean }
+                labels:
+                  type: array
+                  uniqueItems: true
+                  items: { type: string }
+                  description: Exact labels requested by the assigned GitHub job. Older routers may omit this field.
       responses:
         "200":
           description: The event was received.
@@ -689,6 +697,11 @@ components:
       properties:
         cancelled: { type: boolean }
         cancelledCount: { type: [integer, "null"] }
+        cancelledAssignmentIds:
+          type: array
+          description: IDs of assigned jobs asked to stop by label cancellation. Excludes queued jobs and idle runners.
+          items: { type: integer }
+          uniqueItems: true
     DispatchSkipReason:
       type: string
       enum: [virtual_machine_exists, paused, already_tracked, at_capacity, label_mismatch, no_host_available]

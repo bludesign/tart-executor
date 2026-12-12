@@ -69,6 +69,20 @@ final class ObservationAPITests: XCTestCase {
         XCTAssertTrue(jobs.isEmpty)
     }
 
+    func testRouterOverrideRequiresManagementAuthorization() async throws {
+        let server = makeServer()
+        await server.jobHandler.rememberTerminal(42)
+        let payload = WebhookResponse.WorkflowJobResponse(id: 42, labels: ["runner", "image"])
+        let forced = try JSONEncoder.api.encode(WebhookResponse(action: .queued, workflow_job: payload, force: true))
+        let denied = await server.routerResponse(for: request(path: "/router", body: forced))
+        XCTAssertEqual(denied.statusCode, .unauthorized)
+        let normal = try JSONEncoder.api.encode(WebhookResponse(action: .queued, workflow_job: payload))
+        let blocked = await server.routerResponse(for: request(path: "/router", body: normal))
+        XCTAssertEqual(blocked.statusCode, .conflict)
+        let retry = await server.routerResponse(for: request(path: "/router", body: forced, token: "test-token"))
+        XCTAssertEqual(retry.statusCode, .ok)
+    }
+
     func testForceCannotOverrideInvalidResources() async throws {
         let server = makeServer()
         let dispatch = ExecutorDispatchRequest(id: 42, labels: ["runner", "image", "memory:-1"], force: true)

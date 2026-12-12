@@ -62,7 +62,7 @@ extension RouterJobHandler {
                     let completed = status.status == "completed"
                     if completed { rememberCompletedJob(id: queued.id) }
                     if let name = status.runnerName, !name.isEmpty {
-                        await sendRunnerEvent(.init(jobId: status.id, runnerName: name, completed: completed))
+                        await sendRunnerEvent(.init(jobId: status.id, runnerName: name, completed: completed, labels: Set(status.labels)))
                     }
                     continue
                 }
@@ -83,10 +83,11 @@ extension RouterJobHandler {
                     pinnedHostname: nil,
                     repository: status.repository
                 )
-                for (hostname, runners) in ownership {
-                    if let name = runners.first(where: { $0.id == job.id })?.vmName {
-                        job.displacedRunner = (hostname, name)
-                    }
+                for host in hosts {
+                    guard let busy = ownership[host.hostname]?.first(where: { $0.id == job.id }),
+                          let name = busy.vmName, let assigned = busy.assignedJobId else { continue }
+                    displace(job, from: host, name: name, assignedTo: assigned, ownership: ownership)
+                    break
                 }
                 jobs[job.id] = job
                 reconciledAt[job.id] = Date()
@@ -145,11 +146,12 @@ extension RouterJobHandler {
             finishJob(id: job.id)
             await completeRunner(
                 jobId: job.id, runnerName: status.runnerName ?? job.confirmedRunnerName,
-                known: true, inventory: ownership
+                known: true, inventory: ownership, borrowed: job.borrowedRunner
             )
             logger.info("Job Router Reconciled Completed Job", job: job)
         case "in_progress":
-            job.workflowJob = WorkflowJob(id: job.id, action: .inProgress, labels: job.workflowJob.labels, github: job.workflowJob.github)
+            let labels = status.labels.isEmpty ? job.workflowJob.labels : Set(status.labels)
+            job.workflowJob = WorkflowJob(id: job.id, action: .inProgress, labels: labels, github: job.workflowJob.github)
             if let runnerName = status.runnerName, !runnerName.isEmpty {
                 await confirmAssignment(job, runnerName: runnerName, ownership: ownership)
             }

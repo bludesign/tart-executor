@@ -130,8 +130,9 @@ extension ExecutorJobHandler {
 
     private func applyStatus(_ status: GitHubJobStatus, to job: ExecutorPendingJob) {
         let action: WorkflowAction = status.status == "completed" ? .completed : .inProgress
+        let labels = status.labels.isEmpty ? job.workflowJob.labels : status.labels
         let event = ExecutorPendingJob(
-            workflowJob: WorkflowJob(id: job.id, action: action, labels: job.workflowJob.labels, github: status.context),
+            workflowJob: WorkflowJob(id: job.id, action: action, labels: labels, github: status.context),
             imageName: job.imageName, netBridgedAdapter: job.netBridgedAdapter, isInsecure: job.isInsecure,
             isHeadless: job.isHeadless, cpu: job.cpu, memory: job.memory
         )

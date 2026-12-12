@@ -21,6 +21,7 @@ struct ActiveJob {
     let imageName: String
     var state: MachineState = .provisioning
     var assignedJobId: Int?
+    var assignedLabels: Set<String>?
     var machine: VirtualMachine?
     var routed = false
     var idleTask: Task<Void, Never>?
@@ -121,7 +122,7 @@ actor ExecutorJobHandler {
         Task { await notifyRouter() }
     }
 
-    func handle(pendingJob: ExecutorPendingJob, runnerName: String? = nil) -> Bool {
+    func handle(pendingJob: ExecutorPendingJob, runnerName: String? = nil, forceRouterAdmission: Bool = false) -> Bool {
         guard pendingJob.id > 0 else { return false }
         if pendingJob.action == .queued || pendingJob.action == .inProgress, isTerminal(pendingJob.id) {
             return true
@@ -133,7 +134,7 @@ actor ExecutorJobHandler {
         }
         switch pendingJob.action {
         case .routerStart:
-            return handleRouterStart(pendingJob: pendingJob)
+            return handleRouterStart(pendingJob: pendingJob, force: forceRouterAdmission)
         case .waiting:
             logger.info("Job Handle Waiting", pendingJob: pendingJob)
         case .queued:

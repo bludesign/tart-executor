@@ -7,62 +7,97 @@ extension RouterJobHandler {
     func reconcilePlacements(now: Date = Date()) async {
         let candidates = jobs.values.filter { job in
             !job.cancellationRequested && job.workflowJob.action == .queued &&
-                (job.uncertainHost != nil || job.sentToHost != nil || job.displacedRunner != nil)
+                (job.needsForceInventory || job.uncertainHost != nil || job.sentToHost != nil || job.displacedRunner != nil)
         }
+        let inventoryStarted = Date()
         guard !candidates.isEmpty, let ownership = await fleetInventory() else { return }
-        for job in candidates {
+        // Rotate checks so an unavailable repository cannot starve later jobs.
+        for job in candidates.sorted(by: { ($0.lastPlacementCheck, $0.id) < ($1.lastPlacementCheck, $1.id) }) {
             guard jobs[job.id] === job, !job.cancellationRequested, job.workflowJob.action == .queued else { continue }
+            // A successful cancellation can leave a VM deleting on a different host.
+            // Check all hosts before the first forced delivery, even after a router restart.
+            job.needsForceInventory = false
             if let displaced = job.displacedRunner,
                ownership[displaced.host]?.contains(where: { $0.vmName == displaced.name }) == false {
                 job.displacedRunner = nil
             }
-            if let host = hosts.first(where: { host in
-                ownership[host.hostname]?.contains { runner in
-                    if runner.assignedJobId == job.id { return true }
-                    guard runner.id == job.id, runner.assignedJobId == nil else { return false }
-                    if let blocked = job.displacedRunner, runner.vmName == blocked.name { return false }
-                    return true
-                } == true
-            }) {
-                if job.sentToHost !== host { job.sentToHost = host }
-                job.missingSince = nil
-                continue
-            }
+            if reconcileAllocation(job, ownership: ownership) { continue }
             guard let host = job.sentToHost ?? job.uncertainHost else { continue }
-            if let busy = ownership[host.hostname]?.first(where: { $0.id == job.id && $0.assignedJobId != nil }),
-               let name = busy.vmName {
-                job.displacedRunner = (host.hostname, name)
-                job.sentToHost = nil
-                continue
-            }
             guard let missing = job.missingSince else {
                 job.missingSince = now
                 continue
             }
-            guard now.timeIntervalSince(missing) >= Constants.lostJobRequeueInterval else { continue }
-            if let reconciler, let repository = job.repository {
-                do {
-                    let status = try await reconciler.job(id: job.id, repository: repository)
-                    guard jobs[job.id] === job, !job.cancellationRequested, job.workflowJob.action == .queued,
-                          job.missingSince == missing, status.id == job.id, status.repository == repository else { continue }
-                    guard status.status == "queued" else {
-                        await applyGitHubStatus(status, to: job, ownership: ownership)
-                        continue
-                    }
-                } catch {
-                    logger.error("Job Router Lost Runner Status Unavailable", job: job, error: error)
+            if let queued = job.verifiedQueued, queued.repository == job.repository,
+               Date().timeIntervalSince(queued.at) < Constants.lostJobRequeueInterval {
+                // A lookup completed during this poll. Its follow-up pass will have newer inventory.
+                guard queued.at <= inventoryStarted else { continue }
+            } else {
+                guard now.timeIntervalSince(missing) >= Constants.lostJobRequeueInterval else { continue }
+                if let reconciler, let repository = job.repository {
+                    verifyMissing(job, since: missing, repository: repository, using: reconciler)
                     continue
                 }
             }
             logger.info("Job Router Requeued Missing Runner", job: job, host: host)
             job.lastFailedHost = host.hostname
+            job.borrowedRunner = nil
             job.sentToHost = nil
+        }
+    }
+
+    private func reconcileAllocation(_ job: RouterPendingJob, ownership: Inventory) -> Bool {
+        for host in hosts {
+            guard let runner = ownership[host.hostname]?.first(where: { vm in
+                if let assigned = vm.assignedJobId { return assigned == job.id }
+                return job.reserved(vm, on: host)
+            }) else { continue }
+            // A deleting VM still blocks replacement, including force, but cannot run work.
+            if runner.vmState == "stopping" || runner.vmState == "cleanup_failed" {
+                job.sentToHost = nil
+                job.uncertainHost = host
+            } else if job.sentToHost !== host {
+                job.sentToHost = host
+            }
+            job.missingSince = nil
+            return true
+        }
+        guard let host = job.sentToHost ?? job.uncertainHost,
+              let busy = ownership[host.hostname]?.first(where: { job.reserved($0, on: host) }),
+              let assigned = busy.assignedJobId, let name = busy.vmName else { return false }
+        displace(job, from: host, name: name, assignedTo: assigned, ownership: ownership)
+        return true
+    }
+
+    /// A stalled GitHub request must hold only its own job. A positive result schedules
+    /// another inventory pass so a runner that appeared during the lookup takes precedence.
+    private func verifyMissing(
+        _ job: RouterPendingJob, since missing: Date, repository: String, using reconciler: any RouterGitHubReconciling
+    ) {
+        guard checkingPlacements.count < Constants.maxPlacementChecks, checkingPlacements.insert(job.id).inserted else { return }
+        job.lastPlacementCheck = Date()
+        Task {
+            defer { checkingPlacements.remove(job.id) }
+            do {
+                let status = try await reconciler.job(id: job.id, repository: repository)
+                let ownership = status.status == "in_progress" ? await fleetInventory() : nil
+                guard jobs[job.id] === job, !job.cancellationRequested, job.workflowJob.action == .queued,
+                      job.missingSince == missing, job.repository == repository,
+                      status.id == job.id, status.repository == repository else { return }
+                if status.status == "queued" {
+                    job.verifiedQueued = (repository, Date())
+                    await updateStatus()
+                } else {
+                    await applyGitHubStatus(status, to: job, ownership: ownership)
+                }
+            } catch {
+                logger.error("Job Router Lost Runner Status Unavailable", job: job, error: error)
+            }
         }
     }
 
     private func needsDispatch(_ job: RouterPendingJob) -> Bool {
         jobs[job.id] === job && completedJobs[job.id] == nil && job.sentToHost == nil &&
-            !job.cancellationRequested && job.uncertainHost == nil && job.workflowJob.action == .queued
+            !job.needsForceInventory && !job.cancellationRequested && job.uncertainHost == nil && job.workflowJob.action == .queued
     }
 
     func sendQueuedJobs() async {
@@ -147,8 +182,12 @@ extension RouterJobHandler {
         payload.github = job.workflowJob.github
         request.httpBody = try JSONEncoder.api.encode(WebhookResponse(
             action: .queued, workflow_job: payload,
-            repository: job.repository.map { .init(fullName: $0) }
+            repository: job.repository.map { .init(fullName: $0) },
+            force: job.force ? true : nil
         ))
+        if job.force, let executorApiToken, !executorApiToken.isEmpty {
+            request.setValue("Bearer \(executorApiToken)", forHTTPHeaderField: "Authorization")
+        }
         // Preserve webhook tracing without copying client credentials or signatures
         // that no longer match the re-encoded request body.
         for (header, value) in job.headers where ["x-github-event", "x-github-delivery"].contains(header.rawValue.lowercased()) {

@@ -207,6 +207,8 @@ Discovery remains bounded by `github.scan` repository, run, time, and rate-limit
 
 If a router delivery times out or an old allocation is still being deleted, the router holds the job. Manual dispatch reports `reason: uncertain`. Check `uncertainHost` on the router job for the last attempted executor. The router checks all executor inventories and waits at least 15 seconds before retrying a missing allocation. When GitHub reconciliation and repository details are available, it also verifies that GitHub still reports the job as queued. Avoid forcing a replacement while delivery is unresolved.
 
+The router checks up to four missing placements concurrently without delaying unrelated jobs. If GitHub assigns a runner to another job, the router can reserve that job's unassigned VM for the displaced job when the labels and host pin match.
+
 For jobs queued directly on an executor, a VM that fails or exits before the job starts is retried after 30 seconds. With GitHub scanning configured and the repository known, a fresh job lookup must confirm the job is still queued. A failed or mismatched lookup defers the retry. Without that configuration, retries rely on webhooks and local tracking. Completion or cancellation stops retries. A pause delays them until capacity becomes available after resume. Standalone executors also rotate through up to four running jobs per pass to recover missed lifecycle events using exact GitHub lookups.
 
 The management API also supports manual recovery without GitHub credentials of your own:
@@ -233,7 +235,9 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 
 Send it to the router instead (`http://127.0.0.1:3251/api/v1/jobs/dispatch`) to have it placed on whichever executor has capacity, optionally pinning one with `"host": "server-1"`. Include `"repository": "bludesign/tart"` so the router can check its exact status later. Webhooks and automatic discovery supply this repository metadata automatically; older manual dispatches without it can only acquire it if a later scan finds the job.
 
-Pass the complete label set, including `cpu:`/`memory:` labels, unchanged. These become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards. A pause or an existing VM for that job ID still blocks dispatch. On the router, `force` can clear existing placement and queue the job again. Use it only after checking that no executor owns the job. Unconfirmed or in-flight delivery and pending cancellation still block replacement.
+Pass the complete label set, including `cpu:`/`memory:` labels, unchanged. These become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards. A pause or an existing VM for that job ID still blocks dispatch.
+
+On the router, `force` can queue a previously cancelled job again, including on the same executor after cleanup. The router checks every executor for an existing VM before sending the request. When the executor requires authentication, configure `reconciliation.executorApiToken` for this override. Pause, capacity limits, unresolved delivery, cleanup and pending cancellation still block replacement.
 
 ### Checking webhook ingress
 
@@ -268,9 +272,11 @@ The management API stays available. Check `startupComplete` on `GET /api/v1/stat
 
 The executor limits provisioning and startup separately. Registration must succeed before the
 guest starts listening. A job-start hook marks the runner busy before invoking the image's
-`~/.tartelet/pre-run.sh` hook. The executor checks idle runners through a fresh SSH connection
-and verifies the VM identity and worker activity. If activity is uncertain, it keeps the VM
-and checks again. The idle timeout does not cap the duration of a running job.
+`~/.tartelet/pre-run.sh` hook or, if absent, the runner's existing `ACTIONS_RUNNER_HOOK_JOB_STARTED`
+hook from `.env`. Before idle retirement, the executor uses a fresh SSH connection to check the
+VM identity and worker activity. It temporarily suspends the listener and checks for work again.
+If retirement fails, the guest resumes the listener. The idle timeout does not cap the duration
+of a running job.
 
 A failed deletion keeps the VM slot and its CPU and memory reservation until deletion succeeds
 or Tart confirms the VM is gone. Check `cleanupFailedVMs` and the job's `vmState` during
@@ -328,9 +334,11 @@ not be confirmed. The job shows `cancellationRequested: true` and dispatch for t
 assignment, then retry the request.
 
 Only use `POST /api/v1/jobs/cancel` when you intend to cancel **every** job matching the
-exact label set. The router removes matching queued jobs and forwards the request to all
-executors. A 502 means some executors could not confirm cancellation. These APIs control
-local runner demand. Cancel the workflow in GitHub as well if it should no longer run.
+exact label set. For assigned VMs, cancellation matches the labels of the job GitHub assigned,
+even if the runner was registered with additional labels. The router removes matching queued
+jobs and asks all executors to cancel matching runners. Executors report the assigned jobs
+they stopped in `cancelledAssignmentIds`. If the router returns 502, unconfirmed running jobs
+stay suspended for a cancellation retry. These APIs control local runner demand. Cancel the workflow in GitHub as well if it should no longer run.
 
 ### Pausing an executor
 

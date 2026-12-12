@@ -143,20 +143,7 @@ final class ExecutorServer {
             guard let self else {
                 return .init(statusCode: .badGateway)
             }
-            do {
-                let bodyData = try await request.bodyData
-                let webhookResponse = try decoder.decode(WebhookResponse.self, from: bodyData)
-                let workflowJob = WorkflowJob(
-                    id: webhookResponse.workflow_job.id,
-                    action: .routerStart,
-                    labels: webhookResponse.workflow_job.labels,
-                    github: webhookResponse.jobContext
-                )
-                await jobHandler.observeJob(webhookResponse.jobContext)
-                return .init(statusCode: await handleWorkflowJob(workflowJob))
-            } catch {
-                return .init(statusCode: .badRequest)
-            }
+            return await routerResponse(for: request)
         }
 
         await server.appendRoute("GET /metrics") { [weak self] _ in
@@ -215,8 +202,8 @@ tart_executor_memory_used\(labels) \(jobStatus.memoryUsed)
             do {
                 let bodyData = try await request.bodyData
                 let cancelRequest = try decoder.decode(CancelJobsRequest.self, from: bodyData)
-                await jobHandler.cancelJobsByLabels(cancelRequest.labels)
-                return .init(statusCode: .ok)
+                let count = await jobHandler.cancelJobsByLabels(cancelRequest.labels)
+                return .init(statusCode: count == nil ? .conflict : .ok)
             } catch {
                 logger.error("Executor Web Server Cancel Error", parameters: [
                     LogParameterKey.error: error.localizedDescription

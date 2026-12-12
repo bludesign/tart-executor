@@ -1,5 +1,11 @@
 import Foundation
 
+/// A positive probe holds the listener for a limited time. Callers must consume
+/// the result before this deadline, measured from the start of the probe.
+public enum VirtualMachineIdleCheck {
+    public static let timeout: Duration = .seconds(10)
+}
+
 public enum VirtualMachineProgress: Sendable {
     case registering
     case ready
@@ -17,7 +23,7 @@ public protocol VirtualMachine {
         isHeadless: Bool,
         onProgress: @escaping @Sendable (VirtualMachineProgress) async -> Void
     ) async throws
-    /// Only a positive, current idle check can authorize retiring an unassigned runner.
+    /// Prepare to retire an unassigned runner. Success temporarily suspends admission.
     func confirmIdle() async -> Bool
     func setCpu(_ cpu: Int) async throws
     func setMemory(_ memory: Int) async throws

@@ -4,10 +4,24 @@ import GitHubDomain
 import TartCommon
 
 extension ExecutorServer {
+    func routerResponse(for request: HTTPRequest) async -> HTTPResponse {
+        guard let delivery = try? await apiDecoder.decode(WebhookResponse.self, from: request.bodyData) else {
+            return .init(statusCode: .badRequest)
+        }
+        let force = delivery.force == true
+        if force, let denied = authorizationFailure(for: request) { return denied }
+        let job = WorkflowJob(
+            id: delivery.workflow_job.id, action: .routerStart,
+            labels: delivery.workflow_job.labels, github: delivery.jobContext
+        )
+        await jobHandler.observeJob(delivery.jobContext)
+        return .init(statusCode: await handleWorkflowJob(job, forceRouterAdmission: force))
+    }
+
     /// Validates a workflow job's labels and hands it to the job handler. Shared by the webhook
     /// routes (`POST /` and `POST /router`) so the management API can never take a different
     /// path to a virtual machine than GitHub does.
-    func handleWorkflowJob(_ workflowJob: WorkflowJob, runnerName: String? = nil) async -> HTTPStatusCode {
+    func handleWorkflowJob(_ workflowJob: WorkflowJob, runnerName: String? = nil, forceRouterAdmission: Bool = false) async -> HTTPStatusCode {
         let pendingJob: ExecutorPendingJob
         do {
             pendingJob = try planner.makePendingJob(
@@ -30,7 +44,7 @@ extension ExecutorServer {
         ])
 
         if workflowJob.action == .routerStart {
-            switch await jobHandler.routerAdmission(pendingJob) {
+            switch await jobHandler.routerAdmission(pendingJob, force: forceRouterAdmission) {
             case .accepted:
                 return .ok
             case .cleaningUp:

@@ -7,32 +7,36 @@ import VirtualMachineDomain
 import XCTest
 
 final class LifecycleTests: XCTestCase {
-    private let labels: Set<String> = ["runner", "image"]
     private let store = LifecycleStore()
+}
 
-    private func handler(
+extension LifecycleTests {
+    var labels: Set<String> { ["runner", "image"] }
+
+    func handler(
         slots: Int = 1,
+        store: LifecycleStore? = nil,
         status: GitHubQueuedJobsProviding? = nil,
         provisioning: Duration = .seconds(5),
         idle: Duration = .seconds(600)
     ) -> ExecutorJobHandler {
         ExecutorJobHandler(
-            routerUrl: nil, virtualMachineProvider: store, logger: LifecycleLogger(), numberOfMachines: slots,
+            routerUrl: nil, virtualMachineProvider: store ?? self.store, logger: LifecycleLogger(), numberOfMachines: slots,
             cpuLimit: 6, totalMemory: 16_384, statusProvider: status, provisioningTimeout: provisioning,
             idleTimeout: idle, cleanupRetryDelay: .milliseconds(15)
         ) { try await Task.sleep(for: .milliseconds(10)) }
     }
 
-    private func job(_ id: Int, _ action: WorkflowAction = .queued, cpu: Int = 2) -> ExecutorPendingJob {
+    func job(_ id: Int, _ action: WorkflowAction = .queued, cpu: Int = 2, labels override: Set<String>? = nil) -> ExecutorPendingJob {
         let context = GitHubJobContext(workflowJobId: String(id), repository: "owner/repo", status: action.rawValue)
         return ExecutorPendingJob(
-            workflowJob: .init(id: id, action: action, labels: labels, github: context),
+            workflowJob: .init(id: id, action: action, labels: override ?? labels, github: context),
             imageName: "image", netBridgedAdapter: nil, isInsecure: false, isHeadless: true,
             cpu: cpu, memory: 4_096
         )
     }
 
-    private func wait(_ condition: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+    func wait(_ condition: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !(await condition()) {
             guard ContinuousClock.now < deadline else {
@@ -319,6 +323,8 @@ extension LifecycleTests {
         try await wait { await handler.jobStatus.cleanupFailedVMs == [name] }
         let duplicate = await handler.routerAdmission(job(1, .routerStart))
         XCTAssertEqual(duplicate, .cleaningUp)
+        let forced = await handler.routerAdmission(job(1, .routerStart), force: true)
+        XCTAssertEqual(forced, .cleaningUp)
         await store.blockDeletes(false)
         try await wait { await handler.jobStatus.virtualMachines == 0 }
     }

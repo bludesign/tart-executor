@@ -4,12 +4,12 @@ import TartCommon
 import XCTest
 
 extension RouterReconciliationTests {
-    private var smallJobLabels: Set<String> { ["tartelet", "image", "cpu:2", "memory:4096"] }
-    private var deliveryRequests: [HandlerReconciliationURLProtocol.CapturedRequest] {
+    var smallJobLabels: Set<String> { ["tartelet", "image", "cpu:2", "memory:4096"] }
+    var deliveryRequests: [HandlerReconciliationURLProtocol.CapturedRequest] {
         HandlerReconciliationURLProtocol.requests.filter { $0.path == "/router" }
     }
 
-    private func fleet() async -> (RouterJobHandler, StubReconciler) {
+    func fleet() async -> (RouterJobHandler, StubReconciler) {
         let reconciler = StubReconciler(snapshot: snapshot(jobs: []))
         let handler = await makeHandler(reconciler: reconciler, hosts: [
             makeHost(hostname: "one"), makeHost(hostname: "two", priority: 1)
@@ -18,6 +18,25 @@ extension RouterReconciliationTests {
             HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0), hostname: name)
         }
         return (handler, reconciler)
+    }
+
+    func testOnlyManualForceSendsAuthorizedOverride() async throws {
+        let source = StubReconciler(snapshot: snapshot(jobs: []))
+        let handler = await makeHandler(reconciler: source, hosts: [makeHost()])
+        let small: Set<String> = ["tartelet", "image", "cpu:2"]
+        let body = try JSONEncoder.api.encode(WebhookResponse(
+            action: .queued, workflow_job: .init(id: 1, labels: small), force: true
+        ))
+        await handler.handleJob(job: RouterPendingJob(
+            workflowJob: .init(id: 1, action: .queued, labels: small), headers: [.authorization: "Bearer external"],
+            bodyData: body, pinnedHostname: nil
+        ))
+        _ = await handler.dispatch(id: 2, labels: small, pinnedHostname: "executor", force: true)
+
+        let requests = HandlerReconciliationURLProtocol.requests.filter { $0.path == "/router" }
+        let deliveries = try requests.map { try JSONDecoder.api.decode(WebhookResponse.self, from: $0.body) }
+        XCTAssertEqual(deliveries.map(\.force), [nil, true])
+        XCTAssertEqual(requests.map(\.authorization), [nil, "Bearer executor-token"])
     }
 
     func testCancellationByIDOnlyContactsConfirmedOwner() async throws {
@@ -81,6 +100,48 @@ extension RouterReconciliationTests {
         XCTAssertTrue(cancellations.allSatisfy { $0.authorization == "Bearer executor-token" })
     }
 
+    func testBulkCancellationRequiresExactAssignmentAcknowledgment() async {
+        let (handler, _) = await fleet()
+        let running = pendingJob(id: 7, action: .inProgress)
+        await handler.handleJob(job: running, runnerName: "vm-1")
+        let labels = running.workflowJob.labels
+        HandlerReconciliationURLProtocol.setCancelledAssignments([6])
+        let unconfirmed = await handler.cancelJobsWithLabels(labels)
+        XCTAssertNil(unconfirmed)
+        let suspended = await handler.job(id: 7)
+        XCTAssertEqual(suspended?.cancellationRequested, true)
+        HandlerReconciliationURLProtocol.setCancelledAssignments([7])
+        let retried = await handler.cancelJobsWithLabels(labels)
+        XCTAssertEqual(retried, true)
+        let removed = await handler.job(id: 7)
+        XCTAssertNil(removed)
+    }
+
+    func testBulkCancellationBlocksForceDuringAdmission() async {
+        let (handler, _) = await fleet()
+        let sendStarted = expectation(description: "Executor send started")
+        let gate = ReconciliationGate(arrival: sendStarted)
+        HandlerReconciliationURLProtocol.setSendGate(gate)
+        let delivery = Task {
+            await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: nil, force: false)
+        }
+        await fulfillment(of: [sendStarted], timeout: 3)
+        let cancel = Task { await handler.cancelJobsWithLabels(smallJobLabels) }
+        let deadline = Date().addingTimeInterval(3)
+        while await handler.jobs[1]?.cancellationRequested != true, Date() < deadline { await Task.yield() }
+        let suspended = await handler.job(id: 1)
+        XCTAssertEqual(suspended?.cancellationRequested, true)
+        let forced = await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: "two", force: true)
+        await gate.release()
+        _ = await delivery.value
+        let cancelled = await cancel.value
+        guard case .skippedAlreadyTracked = forced else { return XCTFail("Force bypassed label cancellation") }
+        XCTAssertEqual(cancelled, true)
+        XCTAssertEqual(deliveryRequests.map(\.hostname), ["one.test"])
+        let removed = await handler.job(id: 1)
+        XCTAssertNil(removed)
+    }
+
     func testUnknownCompletionDoesNotCancelMatchingRunners() async {
         let (handler, _) = await fleet()
         await handler.handleJob(job: pendingJob(id: 7, action: .completed))
@@ -130,6 +191,7 @@ extension RouterReconciliationTests {
             XCTAssertEqual(event.jobId, 2)
             XCTAssertEqual(event.runnerName, "vm-a")
             XCTAssertFalse(event.completed)
+            XCTAssertEqual(event.labels, pendingJob(id: 2, action: .inProgress).workflowJob.labels)
         }
     }
 
@@ -257,6 +319,11 @@ extension RouterReconciliationTests {
             await handler.updateStatus()
             await handler.reconcilePlacements(now: .distantFuture)
             await handler.updateStatus()
+            let held = await handler.job(id: 1)
+            XCTAssertEqual(held?.uncertainHost, "one")
+            XCTAssertNil(held?.sentToHost)
+            let forced = await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: "two", force: true)
+            guard case .uncertain(hostname: "one") = forced else { return XCTFail("Force bypassed cleanup") }
             XCTAssertEqual(deliveryRequests.map(\.hostname), ["one.test"])
         }
         await source.setOwnership(["one": [], "two": []])
@@ -293,6 +360,7 @@ extension RouterReconciliationTests {
         XCTAssertEqual(events.map(\.jobId), [1, 2])
         XCTAssertEqual(events.map(\.runnerName), ["vm-a", "vm-b"])
         XCTAssertEqual(events.map(\.completed), [false, true])
+        XCTAssertEqual(events.map(\.labels), [1, 2].map { Set(jobStatus(id: $0).labels) })
         XCTAssertTrue(deliveryRequests.isEmpty)
         XCTAssertFalse(requests.contains { $0.path.hasSuffix("/cancel") || $0.path.hasSuffix("/retire") })
     }

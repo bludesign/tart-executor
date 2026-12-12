@@ -34,16 +34,47 @@ extension RouterJobHandler {
         }), let runner = ownership[host.hostname]?.first(where: { $0.vmName == runnerName }),
            runner.assignedJobId == nil || runner.assignedJobId == job.id {
             if job.sentToHost !== host { job.sentToHost = host }
-            if let donor = jobs[runner.id], donor.id != job.id, donor.workflowJob.action == .queued,
+            let borrower = jobs.values.first { $0.borrowedRunner?.matches(runner, on: host) == true }
+            if let donor = borrower ?? jobs[runner.id], donor.id != job.id, donor.workflowJob.action == .queued,
+               donor.reserved(runner, on: host), !donor.cancellationRequested,
                donor.sentToHost === host || donor.uncertainHost === host {
-                donor.sentToHost = nil
-                donor.displacedRunner = (host.hostname, runnerName)
+                displace(donor, from: host, name: runnerName, assignedTo: job.id, ownership: ownership)
             }
         }
-        await sendRunnerEvent(.init(jobId: job.id, runnerName: runnerName, completed: false))
+        await sendRunnerEvent(.init(jobId: job.id, runnerName: runnerName, completed: false, labels: job.workflowJob.labels))
     }
 
-    func completeRunner(jobId: Int, runnerName: String?, known: Bool, inventory: Inventory? = nil) async {
+    /// GitHub gave this VM to another job. Its own unassigned, compatible VM
+    /// can cover the displaced demand without provisioning a third runner.
+    func displace(
+        _ job: RouterPendingJob, from host: TartHost, name: String, assignedTo: Int, ownership: Inventory
+    ) {
+        if job.borrowedRunner == nil {
+            job.displacedRunner = (host.hostname, name)
+        }
+        job.borrowedRunner = nil
+        job.sentToHost = nil
+        for candidate in hosts where job.pinnedHostname == nil || job.pinnedHostname == candidate.hostname {
+            guard let spare = ownership[candidate.hostname]?.first(where: { vm in
+                guard let spareName = vm.vmName, spareName != name, vm.assignedJobId == nil,
+                      vm.id == assignedTo || jobs[assignedTo]?.borrowedRunner?.matches(vm, on: candidate) == true,
+                      ["provisioning", "booting", "registering", "ready"].contains(vm.vmState),
+                      Set(vm.labels) == job.workflowJob.labels else { return false }
+                return !jobs.values.contains { other in
+                    (other.id != assignedTo && other.borrowedRunner?.name == spareName) || other.confirmedRunnerName == spareName
+                }
+            }), let spareName = spare.vmName else { continue }
+            if spare.id != assignedTo { jobs[assignedTo]?.borrowedRunner = nil }
+            job.borrowedRunner = .init(host: candidate, name: spareName, creatorID: spare.id)
+            job.sentToHost = candidate
+            return
+        }
+    }
+
+    func completeRunner(
+        jobId: Int, runnerName: String?, known: Bool, inventory: Inventory? = nil,
+        borrowed: RouterPendingJob.BorrowedRunner? = nil
+    ) async {
         if let runnerName, !runnerName.isEmpty {
             await sendRunnerEvent(.init(jobId: jobId, runnerName: runnerName, completed: true))
         }
@@ -56,19 +87,29 @@ extension RouterJobHandler {
         }
         guard let ownership else { return }
         for host in hosts {
-            guard jobs[jobId] == nil, completedJobs[jobId] != nil else { return }
-            guard let runner = ownership[host.hostname]?.first(where: { $0.id == jobId }),
-                  let name = runner.vmName, name != runnerName, runner.assignedJobId == nil else { continue }
-            // The executor rechecks this exact VM generation and only retires an idle runner.
-            do {
-                let body = try JSONEncoder.api.encode(RetireRunnerRequest(vmName: name))
-                _ = try await Self.post(
-                    url: host.url.appending(path: "/api/v1/jobs/\(jobId)/retire"), body: body,
-                    token: executorApiToken, session: session
-                )
-            } catch {
-                logger.error("Executor Idle Retirement Unconfirmed", host: host, error: error, [LogParameterKey.vmName: name])
+            for runner in ownership[host.hostname] ?? [] {
+                guard jobs[jobId] == nil, completedJobs[jobId] != nil else { return }
+                guard runner.id == jobId || borrowed?.matches(runner, on: host) == true,
+                      let name = runner.vmName, name != runnerName, runner.assignedJobId == nil,
+                      !jobs.values.contains(where: { $0.borrowedRunner?.matches(runner, on: host) == true }) else { continue }
+                do {
+                    try await retireRunner(on: host, creatorID: runner.id, name: name)
+                } catch {
+                    logger.error("Executor Idle Retirement Unconfirmed", host: host, error: error, [LogParameterKey.vmName: name])
+                }
             }
+        }
+    }
+
+    // The executor checks the exact VM generation and only retires an idle runner.
+    private func retireRunner(on host: TartHost, creatorID: Int, name: String) async throws {
+        let body = try JSONEncoder.api.encode(RetireRunnerRequest(vmName: name))
+        let data = try await Self.post(
+            url: host.url.appending(path: "/api/v1/jobs/\(creatorID)/retire"), body: body,
+            token: executorApiToken, session: session
+        )
+        guard try JSONDecoder.api.decode([String: Bool].self, from: data)["accepted"] == true else {
+            throw URLError(.resourceUnavailable)
         }
     }
 
@@ -105,7 +146,7 @@ extension RouterJobHandler {
                   runner.id == id || runner.vmState != nil else { throw URLError(.resourceUnavailable) }
             if runner.assignedJobId == nil, runner.vmState != nil {
                 // Refresh the binding on this host before asking it to cancel a displaced job.
-                let event = RunnerEvent(jobId: id, runnerName: name, completed: false)
+                let event = RunnerEvent(jobId: id, runnerName: name, completed: false, labels: job.workflowJob.labels)
                 _ = try await Self.post(
                     url: host.url.appending(path: "/api/v1/github/runner-events"),
                     body: try JSONEncoder.api.encode(event), token: executorApiToken, session: session
@@ -113,10 +154,19 @@ extension RouterJobHandler {
             }
         } else if assigned == nil {
             guard job.workflowJob.action == .queued else { throw URLError(.resourceUnavailable) }
+            if let borrowed = job.borrowedRunner {
+                guard let spare = runners.first(where: { borrowed.matches($0, on: host) }),
+                      spare.assignedJobId == nil, spare.vmState != "stopping", spare.vmState != "cleanup_failed" else { return }
+                // Cancelling by the creator ID would stop the job that took the original VM.
+                try await retireRunner(on: host, creatorID: borrowed.creatorID, name: borrowed.name)
+                return
+            }
             guard let runner = runners.first(where: { $0.id == id }) else {
-                if job.uncertainHost != nil,
-                   Date().timeIntervalSince(job.missingSince ?? Date()) < Constants.lostJobRequeueInterval {
-                    throw URLError(.resourceUnavailable)
+                if job.uncertainHost != nil {
+                    if job.missingSince == nil { job.missingSince = Date() }
+                    if let missing = job.missingSince, Date().timeIntervalSince(missing) < Constants.lostJobRequeueInterval {
+                        throw URLError(.resourceUnavailable)
+                    }
                 }
                 return
             }
@@ -138,17 +188,25 @@ extension RouterJobHandler {
     /// nil indicates that one or more hosts could not confirm their result.
     func cancelJobsWithLabels(_ labels: Set<String>) async -> Bool? {
         let matches = jobs.values.filter { $0.workflowJob.labels == labels }
-        for job in matches { finishJob(id: job.id) }
+        for job in matches { job.cancellationRequested = true }
         for job in matches { _ = await job.delivery?.value }
         guard let body = try? JSONEncoder.api.encode(CancelJobsRequest(labels: labels)) else { return nil }
         let results = await broadcast(path: "/api/v1/jobs/cancel", body: body)
-        guard results.count == hosts.count else { return nil }
-        var cancelled = !matches.isEmpty
-        for data in results {
-            guard let result = try? JSONDecoder.api.decode(CancelResponse.self, from: data) else { return nil }
-            if result.cancelled { cancelled = true }
+        let replies = results.compactMap { try? JSONDecoder.api.decode(CancelResponse.self, from: $0) }
+        let assignments = Set(replies.flatMap { $0.cancelledAssignmentIds ?? [] })
+        var confirmed = replies.count == hosts.count
+        var cancelled = replies.contains(where: \.cancelled)
+        for job in matches where jobs[job.id] === job {
+            // An idle VM or a different job with the same labels may have been
+            // cancelled. Keep unconfirmed assignments suspended and retryable.
+            if job.workflowJob.action == .inProgress && !assignments.contains(job.id) {
+                confirmed = false
+                continue
+            }
+            finishJob(id: job.id)
+            cancelled = true
         }
-        return cancelled
+        return confirmed ? cancelled : nil
     }
 
     func sendRunnerEvent(_ event: RunnerEvent) async {
@@ -183,7 +241,8 @@ extension RouterJobHandler {
     }
 
     private static func post(url: URL, body: Data?, token: String?, session: URLSession) async throws -> Data {
-        var request = URLRequest(url: url, timeoutInterval: 5)
+        // Cancellation can require a fresh guest idle check for each matching runner.
+        var request = URLRequest(url: url, timeoutInterval: url.lastPathComponent == "cancel" ? 30 : 5)
         request.httpMethod = "POST"
         if let token, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

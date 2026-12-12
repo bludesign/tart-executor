@@ -108,6 +108,8 @@ public struct WebhookResponse: Codable {
     public let action: WorkflowAction
     public let workflow_job: WorkflowJobResponse
     public let repository: RepositoryResponse?
+    /// Honored only on an authorized router delivery, never on a GitHub webhook.
+    public let force: Bool?
 
     public var jobContext: GitHubJobContext {
         func date(_ value: String?) -> Date? {
@@ -129,9 +131,10 @@ public struct WebhookResponse: Codable {
         return job.github.map { $0.merging(context) } ?? context
     }
 
-    public init(action: WorkflowAction, workflow_job: WorkflowJobResponse, repository: RepositoryResponse? = nil) {
+    public init(action: WorkflowAction, workflow_job: WorkflowJobResponse, repository: RepositoryResponse? = nil, force: Bool? = nil) {
         self.action = action
         self.workflow_job = workflow_job
         self.repository = repository
+        self.force = force
     }
 }

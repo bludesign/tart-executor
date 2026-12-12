@@ -18,9 +18,8 @@ extension RouterJobHandler {
     /// Queues a job the router was never told about, or was told about and lost, and places it
     /// like any webhook-delivered job. `pinnedHostname` restricts placement to one executor.
     ///
-    /// `force` re-places a job the router already tracks, which clears its host attribution. Only
-    /// safe once the caller has confirmed no executor holds a machine for the job — the executors'
-    /// duplicate guards are per-host and cannot see each other.
+    /// A forced request can clear a cancellation. Check fleet ownership before sending it
+    /// because each executor only sees its own machines.
     func dispatch(id: Int, labels: Set<String>, pinnedHostname: String?, force: Bool, repository: String? = nil, github: GitHubJobContext? = nil) async -> RouterDispatchOutcome {
         guard WorkflowJob(id: id, action: .queued, labels: labels).hasValidResourceLabels else {
             return .invalidResources
@@ -65,7 +64,8 @@ extension RouterJobHandler {
             headers: [.contentType: "application/json"],
             bodyData: bodyData,
             pinnedHostname: pinnedHostname,
-            repository: repository
+            repository: repository,
+            force: force
         )
         if force {
             completedJobs[id] = nil

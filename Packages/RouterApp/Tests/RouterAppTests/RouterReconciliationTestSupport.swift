@@ -93,6 +93,7 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
     private static var memoryUsed = 0
     private static var hostStatuses = [String: TartHostStatus]()
     private static var replies = [String: Int]()
+    private static var cancelledAssignments: [Int]?
 
     static var requests: [CapturedRequest] { lock.withLock { capturedRequests } }
 
@@ -105,9 +106,11 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
             memoryUsed = 0
             hostStatuses = [:]
             replies = [:]
+            cancelledAssignments = nil
         }
     }
 
+    static func setCancelledAssignments(_ ids: [Int]) { lock.withLock { cancelledAssignments = ids } }
     static func setSendGate(_ gate: ReconciliationGate) { lock.withLock { sendGate = gate } }
     static func setStatus(_ status: TartHostStatus, hostname: String) {
         lock.withLock { hostStatuses[hostname] = status }
@@ -192,6 +195,10 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
                 client?.urlProtocol(self, didFailWithError: error)
                 return
             }
+        } else if url.path.hasSuffix("/retire") {
+            data = Data(#"{"accepted":true}"#.utf8)
+        } else if url.path == "/api/v1/jobs/cancel", let ids = Self.lock.withLock({ Self.cancelledAssignments }) {
+            data = (try? JSONEncoder.api.encode(CancelResponse(cancelled: !ids.isEmpty, cancelledAssignmentIds: ids))) ?? Data()
         } else if url.path.hasSuffix("/cancel") {
             data = Data(#"{"cancelled":true}"#.utf8)
         } else {

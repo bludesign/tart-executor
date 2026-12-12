@@ -96,24 +96,52 @@ public final class GitHubActionsRunnerSSHConnectionHandler: VirtualMachineSSHCon
     }
 
     public func confirmIdle(of virtualMachine: VirtualMachine, through connection: SSHConnection) async throws -> Bool {
-        let owner = try await connection.readCommandOutput("""
-        # Runner.Worker can already be alive before the job-start hook executes.
-        # Only pgrep's explicit no-match result counts. Errors are inconclusive.
-        pgrep -x Runner.Worker >/dev/null
-        if [ "$?" -eq 1 ] && [ -f "$HOME/.tartelet/registered" ] && [ ! -e "$HOME/.tartelet/busy" ]; then
-          cat "$HOME/.tartelet/registered"
-        fi
-        """)
-        // A stale DHCP or ARP entry might have connected us to a different VM.
+        let owner = try await connection.readCommandOutput(idleCheckScript(name: virtualMachine.name))
         return owner == virtualMachine.name
     }
 
-    func setupScript(name: String, labels: String, url: URL, downloadURL: URL, token: String) -> String {
-        // Quote each interpolated value independently of the quoted SSH heredoc.
-        func literal(_ value: String) -> String {
-            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    // Suspend admission before the final worker check. The guest owns the pause,
+    // so a dropped SSH reply or abandoned retirement always resumes the listener.
+    func idleCheckScript(name: String) -> String {
+        let holdSeconds = VirtualMachineIdleCheck.timeout.components.seconds * 3
+        return #"""
+        receipt="$HOME/.tartelet/idle-\#(UUID().uuidString)"
+        nohup /bin/sh -s -- \#(literal(name)) "$receipt" >/dev/null 2>&1 <<'CHECK_IDLE' &
+        state="$HOME/.tartelet"
+        idle() {
+          [ "$(cat "$state/registered")" = "$1" ] && [ ! -e "$state/busy" ] || return 1
+          pgrep -x 'Runner[.]Worker' >/dev/null
+          [ "$?" -eq 1 ]
         }
+        # A stale DHCP or ARP entry must never suspend a different VM's listener.
+        idle "$1" || exit 1
+        cd "$HOME/actions-runner" || exit 1
+        listener=$(pgrep -x -u "$(id -u)" 'Runner[.]Listener') || exit 1
+        case "$listener" in ''|*[!0-9]*) exit 1 ;; esac
+        [ "$(ps -ww -p "$listener" -o comm=)" -ef ./bin/Runner.Listener ] || exit 1
+        case "$(ps -p "$listener" -o stat=)" in [IRS]*) ;; *) exit 1 ;; esac
+        kill -STOP "$listener" || exit 1
+        trap 'kill -CONT "$listener"; rm -f "$2"' EXIT
+        case "$(ps -p "$listener" -o stat=)" in T*) ;; *) exit 1 ;; esac
+        # A child may be between fork and exec and not named Runner.Worker yet.
+        pgrep -P "$listener" >/dev/null
+        [ "$?" -eq 1 ] && idle "$1" || exit 1
+        printf '%s' "$1" > "$2" || exit 1
+        sleep \#(holdSeconds)
+        CHECK_IDLE
+        keeper=$!
+        while kill -0 "$keeper" 2>/dev/null; do
+          if [ -s "$receipt" ]; then cat "$receipt"; break; fi
+          sleep 0.05
+        done
+        """#
+    }
 
+    private func literal(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    func setupScript(name: String, labels: String, url: URL, downloadURL: URL, token: String) -> String {
         return #"""
         #!/bin/zsh
         set -eo pipefail
@@ -136,20 +164,23 @@ public final class GitHubActionsRunnerSSHConnectionHandler: VirtualMachineSSHCon
           tar xzf "$archive" --directory "$runner"
         fi
 
+        cd "$runner"
+        touch .env
+        # The runner takes the last value and treats everything after '=' literally.
+        sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' .env | tail -n 1 > "$state/image-hook"
         cat > "$state/job-started.sh" <<'JOB_STARTED'
         #!/bin/zsh
         set -e
         touch "$HOME/.tartelet/busy"
-        if [ -f "$HOME/.tartelet/pre-run.sh" ]; then
-          if [ -x "$HOME/.tartelet/pre-run.sh" ]; then
-            exec "$HOME/.tartelet/pre-run.sh"
-          fi
-          exec /bin/bash "$HOME/.tartelet/pre-run.sh"
-        fi
+        hook="$HOME/.tartelet/pre-run.sh"
+        if [ ! -f "$hook" ]; then hook=$(cat "$HOME/.tartelet/image-hook"); fi
+        if [ -z "$hook" ] || [ "$hook" -ef "$HOME/.tartelet/job-started.sh" ]; then exit 0; fi
+        case "$hook" in *.ps1) exec pwsh -NoProfile -File "$hook" ;; esac
+        if [ -x "$hook" ]; then exec "$hook"; fi
+        exec /bin/bash "$hook"
         JOB_STARTED
         chmod 700 "$state/job-started.sh"
 
-        cd "$runner"
         ./config.sh \
           --url \#(literal(url.absoluteString)) \
           --unattended --ephemeral --replace \
@@ -161,7 +192,6 @@ public final class GitHubActionsRunnerSSHConnectionHandler: VirtualMachineSSHCon
 
         # Preserve other runner settings from the image and the user's existing hooks.
         export ACTIONS_RUNNER_HOOK_JOB_STARTED="$state/job-started.sh"
-        touch .env
         sed -i '' '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/d' .env
         printf '\nACTIONS_RUNNER_HOOK_JOB_STARTED=%s\n' "$ACTIONS_RUNNER_HOOK_JOB_STARTED" >> .env
         if [ -f "$state/post-run.sh" ]; then

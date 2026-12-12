@@ -14,6 +14,7 @@ actor RouterJobHandler {
     enum Constants {
         /// Grace period for a completed webhook to arrive after the VM exits.
         static let lostJobRequeueInterval: TimeInterval = 15
+        static let maxPlacementChecks = 4
     }
 
     // Module-internal rather than private so `RouterJobHandler+Dispatch` can reach them; the
@@ -29,6 +30,7 @@ actor RouterJobHandler {
     var reconciledAt = [Int: Date]()
     var isReconciling = false
     var recoveryAttemptedAt = [Int: Date]()
+    var checkingPlacements = Set<Int>()
     let hosts: [TartHost]
     private var isUpdatingStatus = false
     private var needsAnotherUpdate = false
@@ -103,7 +105,10 @@ actor RouterJobHandler {
             }
         case .completed:
             let removed = finishJob(id: newJob.id)
-            await completeRunner(jobId: newJob.id, runnerName: runnerName ?? removed?.confirmedRunnerName, known: removed != nil)
+            await completeRunner(
+                jobId: newJob.id, runnerName: runnerName ?? removed?.confirmedRunnerName,
+                known: removed != nil, borrowed: removed?.borrowedRunner
+            )
             await updateStatus()
             return
         case .waiting, .unknown, .routerStart:
