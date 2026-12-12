@@ -16,7 +16,7 @@ let package = Package(
         .package(path: "Packages/EnvironmentSettings"),
         .package(path: "Packages/RouterApp"),
         .package(path: "Packages/ExecutorApp"),
-        .package(url: "https://github.com/SimplyDanny/SwiftLintPlugins", from: "0.0.0")
+        .package(url: "https://github.com/SimplyDanny/SwiftLintPlugins", exact: "0.65.1")
     ],
     targets: [
         .executableTarget(

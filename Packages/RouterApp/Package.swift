@@ -15,7 +15,7 @@ let package = Package(
         .package(path: "../TartCommon"),
         .package(path: "../Logging"),
         .package(path: "../EnvironmentSettings"),
-        .package(url: "https://github.com/swhitty/FlyingFox.git", .upToNextMajor(from: "0.21.0"))
+        .package(url: "https://github.com/swhitty/FlyingFox.git", .upToNextMajor(from: "0.28.0"))
     ],
     targets: [
         .target(name: "RouterApp", dependencies: [

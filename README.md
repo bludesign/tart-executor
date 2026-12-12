@@ -450,6 +450,12 @@ From the time a job is started to a VM being booted and ready to start that job 
 
 Pull requests with bugfixes and new features are much appreciated. We are happy to review PRs and merge them once they are ready.
 
+### Resolving SSH dependencies
+
+Citadel 0.7.5 refers to `Joannis/swift-nio-ssh`. The project's [SwiftPM mirror](.swiftpm/configuration/mirrors.json) selects [Wellz26's patched 0.3.8 release](https://github.com/Wellz26/swift-nio-ssh/releases/tag/0.3.8) for CVE-2026-43798. SwiftPM keeps the original URL in `Package.resolved`.
+
+SwiftPM reads the mirror configuration from the package being built. Keep the relative links to the root configuration when running or adding standalone packages that depend on SSH.
+
 ### Linting the Codebase with SwiftLint
 
 We use [SwiftLint](https://github.com/realm/SwiftLint) to ensure uniformity in the code. Install SwiftLint using [Homebrew](https://brew.sh) by running the following command in your terminal.

@@ -21,7 +21,7 @@ let package = Package(
         .package(path: "../Networking"),
         .package(path: "../Shell"),
         .package(path: "../SSH"),
-        .package(url: "https://github.com/swhitty/FlyingFox.git", .upToNextMajor(from: "0.21.0"))
+        .package(url: "https://github.com/swhitty/FlyingFox.git", .upToNextMajor(from: "0.28.0"))
     ],
     targets: [
         .target(name: "ExecutorApp", dependencies: [
