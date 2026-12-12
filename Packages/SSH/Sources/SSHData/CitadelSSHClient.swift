@@ -33,17 +33,23 @@ public final class CitadelSSHClient: SSHDomain.SSHClient {
             defer { timer.cancel() }
             do {
                 try Task.checkCancellation()
-                let client = try await Citadel.SSHClient.connect(
-                    on: channel,
-                    authenticationMethod: .passwordBased(username: username, password: password),
+                let settings = SSHClientSettings(
+                    host: host, port: port,
+                    authenticationMethod: { .passwordBased(username: username, password: password) },
                     hostKeyValidator: .acceptAnything()
                 )
+                // This overload waits for authentication before returning the session.
+                let client = try await withTaskExecutorPreference(HandshakeExecutor(channel.eventLoop)) {
+                    try await Citadel.SSHClient.connect(on: channel, settings: settings)
+                }
                 try await channel.pipeline.removeHandler(name: SSHHandshakeGate.name).get()
                 try Task.checkCancellation()
                 return CitadelSSHConnection(client: client, logger: logger)
             } catch {
                 try? await channel.close()
                 try Task.checkCancellation()
+                // TCP is already connected. Citadel reports its login deadline as a connect timeout.
+                if case ChannelError.connectTimeout = error { throw SSHHandshakeError.timedOut }
                 throw error
             }
         } onCancel: {
@@ -80,5 +86,19 @@ public final class CitadelSSHClient: SSHDomain.SSHClient {
             try Task.checkCancellation()
             throw error
         }
+    }
+}
+
+// Citadel 0.12.1 installs handlers synchronously, which NIO requires on the channel's event loop.
+private final class HandshakeExecutor: TaskExecutor {
+    private let loop: EventLoop
+
+    init(_ loop: EventLoop) {
+        self.loop = loop
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let unownedJob = UnownedJob(job)
+        loop.execute { unownedJob.runSynchronously(on: self.asUnownedTaskExecutor()) }
     }
 }

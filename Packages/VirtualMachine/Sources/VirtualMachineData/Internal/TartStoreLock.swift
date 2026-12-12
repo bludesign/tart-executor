@@ -1,23 +1,25 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// Lock a separate file in the actual store. Tart takes its own lock on the directory
 /// during clone and run. Keep this file in place so subsequent opens use the same inode.
-final class TartStoreLock {
+final class TartStoreLock: Sendable {
     private let home: URL
-    private let mutex = NSLock()
-    private var descriptor: Int32?
+    private let descriptor = Mutex<Int32?>(nil)
 
     init(home: URL) {
         self.home = home
     }
 
     deinit {
-        if let descriptor { close(descriptor) }
+        descriptor.withLock { file in
+            if let file { close(file) }
+        }
     }
 
     func acquire() throws {
-        try mutex.withLock {
+        try descriptor.withLock { descriptor in
             guard descriptor == nil else { return }
             try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
             let path = home.appendingPathComponent(".tart-executor.lock").path(percentEncoded: false)

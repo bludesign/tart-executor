@@ -86,6 +86,19 @@ final class CitadelSSHClientTests: XCTestCase {
         }
     }
 
+    func testCitadelLoginDeadlineReportsHandshakeTimeoutAndClosesChannel() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TART_EXECUTOR_INTEGRATION_TESTS"] == "1")
+        let observer = ConnectionObserver()
+        // Keep the peer open past Citadel's 10-second deadline but close it before our outer timer.
+        let server = try await listen(observer: observer, sendBanner: true, peerLifetime: .seconds(15))
+        defer { server.close(promise: nil) }
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .seconds(30))
+        try await expectTimeout(client)
+        try await waitUntil { observer.snapshot.closed == 1 }
+        XCTAssertTrue(observer.snapshot.sawKeyExchange)
+    }
+
     func testCancellationInterruptsStalledAuthenticationAndClosesChannel() async throws {
         let observer = ConnectionObserver()
         let server = try await listen(observer: observer, sendBanner: true)
@@ -132,11 +145,11 @@ final class CitadelSSHClientTests: XCTestCase {
         } catch SSHHandshakeError.timedOut {}
     }
 
-    private func listen(observer: ConnectionObserver, sendBanner: Bool) async throws -> Channel {
+    private func listen(observer: ConnectionObserver, sendBanner: Bool, peerLifetime: TimeAmount = .seconds(3)) async throws -> Channel {
         try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
-                    try channel.pipeline.syncOperations.addHandler(StalledPeer(observer: observer, sendBanner: sendBanner))
+                    try channel.pipeline.syncOperations.addHandler(StalledPeer(observer: observer, sendBanner: sendBanner, lifetime: peerLifetime))
                 }
             }
             .bind(host: "127.0.0.1", port: 0)
@@ -205,11 +218,13 @@ private final class StalledPeer: ChannelInboundHandler {
     typealias OutboundOut = ByteBuffer
     private let observer: ConnectionObserver
     private let sendBanner: Bool
+    private let lifetime: TimeAmount
     private var input = ByteBuffer()
 
-    init(observer: ConnectionObserver, sendBanner: Bool) {
+    init(observer: ConnectionObserver, sendBanner: Bool, lifetime: TimeAmount) {
         self.observer = observer
         self.sendBanner = sendBanner
+        self.lifetime = lifetime
     }
 
     func channelActive(context: ChannelHandlerContext) {
@@ -219,7 +234,7 @@ private final class StalledPeer: ChannelInboundHandler {
         }
         let channel = context.channel
         // A regression should fail the test rather than hanging the test process.
-        let expiry = channel.eventLoop.scheduleTask(in: .seconds(3)) { channel.close(promise: nil) }
+        let expiry = channel.eventLoop.scheduleTask(in: lifetime) { channel.close(promise: nil) }
         channel.closeFuture.whenComplete { _ in expiry.cancel() }
     }
 

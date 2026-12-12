@@ -1,5 +1,4 @@
 import EnvironmentSettings
-import FileSystemData
 import Foundation
 import GitHubData
 import GitHubDomain

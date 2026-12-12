@@ -2,6 +2,7 @@ import EnvironmentSettings
 import Foundation
 import LoggingDomain
 @testable import RouterApp
+import Synchronization
 import TartCommon
 import XCTest
 
@@ -167,38 +168,33 @@ private final class ReconciliationTestLogger: Logger {
 }
 
 private final class ReconciliationURLProtocol: URLProtocol {
-    private static let lock = NSLock()
-    private static var handler: ((URLRequest) -> (Int, Data))?
-    private static var capturedRequests: [URLRequest] = []
+    typealias Handler = @Sendable (URLRequest) -> (Int, Data)
 
-    static var requests: [URLRequest] {
-        lock.lock()
-        defer { lock.unlock() }
-        return capturedRequests
+    private struct State {
+        var handler: Handler?
+        var capturedRequests = [URLRequest]()
     }
 
-    static func install(_ response: @escaping (URLRequest) -> (Int, Data)) {
-        lock.lock()
-        defer { lock.unlock() }
-        handler = response
-        capturedRequests = []
+    private static let state = Mutex(State())
+
+    static var requests: [URLRequest] { state.withLock { $0.capturedRequests } }
+
+    static func install(_ response: @escaping Handler) {
+        state.withLock { $0 = State(handler: response) }
     }
 
     static func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        handler = nil
-        capturedRequests = []
+        state.withLock { $0 = State() }
     }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
     override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.lock.lock()
-        Self.capturedRequests.append(request)
-        let handler = Self.handler
-        Self.lock.unlock()
+        let handler = Self.state.withLock { state in
+            state.capturedRequests.append(request)
+            return state.handler
+        }
         guard let handler, let url = request.url else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return

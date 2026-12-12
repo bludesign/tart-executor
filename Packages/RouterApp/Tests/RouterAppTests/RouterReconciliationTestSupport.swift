@@ -1,6 +1,7 @@
 import Foundation
 import LoggingDomain
 @testable import RouterApp
+import Synchronization
 import TartCommon
 import XCTest
 
@@ -85,40 +86,34 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
         let authorization: String?
     }
 
-    private static let lock = NSLock()
-    private static var capturedRequests = [CapturedRequest]()
-    private static var sendGate: ReconciliationGate?
-    private static var activeMachines = 0
-    private static var cpuUsed = 0
-    private static var memoryUsed = 0
-    private static var hostStatuses = [String: TartHostStatus]()
-    private static var replies = [String: Int]()
-    private static var cancelledAssignments: [Int]?
-
-    static var requests: [CapturedRequest] { lock.withLock { capturedRequests } }
-
-    static func reset() {
-        lock.withLock {
-            capturedRequests = []
-            sendGate = nil
-            activeMachines = 0
-            cpuUsed = 0
-            memoryUsed = 0
-            hostStatuses = [:]
-            replies = [:]
-            cancelledAssignments = nil
-        }
+    private struct State {
+        var capturedRequests = [CapturedRequest]()
+        var sendGate: ReconciliationGate?
+        var activeMachines = 0
+        var cpuUsed = 0
+        var memoryUsed = 0
+        var hostStatuses = [String: TartHostStatus]()
+        var replies = [String: Int]()
+        var cancelledAssignments: [Int]?
     }
 
-    static func setCancelledAssignments(_ ids: [Int]) { lock.withLock { cancelledAssignments = ids } }
-    static func setSendGate(_ gate: ReconciliationGate) { lock.withLock { sendGate = gate } }
+    private static let state = Mutex(State())
+
+    static var requests: [CapturedRequest] { state.withLock { $0.capturedRequests } }
+
+    static func reset() {
+        state.withLock { $0 = State() }
+    }
+
+    static func setCancelledAssignments(_ ids: [Int]) { state.withLock { $0.cancelledAssignments = ids } }
+    static func setSendGate(_ gate: ReconciliationGate) { state.withLock { $0.sendGate = gate } }
     static func setStatus(_ status: TartHostStatus, hostname: String) {
-        lock.withLock { hostStatuses[hostname] = status }
+        state.withLock { $0.hostStatuses[hostname] = status }
     }
 
     /// Use zero for a connection loss after the executor accepted the request.
     static func setReply(_ status: Int, hostname: String, path: String = "/router") {
-        lock.withLock { replies[hostname + path] = status }
+        state.withLock { $0.replies[hostname + path] = status }
     }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
@@ -126,28 +121,28 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     override func startLoading() {
         let body = request.httpBody ?? readBodyStream()
-        let gate = Self.lock.withLock { () -> ReconciliationGate? in
+        let gate = Self.state.withLock { state -> ReconciliationGate? in
             let hostname = request.url?.host ?? ""
-            Self.capturedRequests.append(.init(
+            state.capturedRequests.append(.init(
                 hostname: hostname, path: request.url?.path ?? "", body: body,
                 authorization: request.value(forHTTPHeaderField: "Authorization")
             ))
             guard request.url?.path == "/router" else { return nil }
-            if let code = Self.replies[hostname + "/router"], code >= 400 { return nil }
+            if let code = state.replies[hostname + "/router"], code >= 400 { return nil }
             if let payload = try? JSONDecoder().decode(WebhookResponse.self, from: body) {
                 let job = WorkflowJob(id: payload.workflow_job.id, action: .queued, labels: payload.workflow_job.labels)
-                if var status = Self.hostStatuses[hostname] {
+                if var status = state.hostStatuses[hostname] {
                     status.activeVirtualMachines += 1
                     status.reserve(.init(cpu: job.cpu, memory: job.memory))
-                    Self.hostStatuses[hostname] = status
+                    state.hostStatuses[hostname] = status
                 } else {
-                    Self.activeMachines += 1
-                    Self.cpuUsed += job.cpu ?? 0
-                    Self.memoryUsed += job.memory ?? 0
+                    state.activeMachines += 1
+                    state.cpuUsed += job.cpu ?? 0
+                    state.memoryUsed += job.memory ?? 0
                 }
             }
-            defer { Self.sendGate = nil }
-            return Self.sendGate
+            defer { state.sendGate = nil }
+            return state.sendGate
         }
         if let gate {
             Task {
@@ -175,18 +170,18 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     private func respond() {
         guard let url = request.url else { return }
-        let code = Self.lock.withLock { Self.replies[(url.host ?? "") + url.path] ?? 200 }
+        let code = Self.state.withLock { $0.replies[(url.host ?? "") + url.path] ?? 200 }
         if code == 0 {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
         }
         let data: Data
         if url.path == "/status" {
-            let status = Self.lock.withLock {
-                Self.hostStatuses[url.host ?? ""] ?? TartHostStatus(
+            let status = Self.state.withLock { state in
+                state.hostStatuses[url.host ?? ""] ?? TartHostStatus(
                     inProgressJobs: 0, pendingJobs: 0, startedPendingJobs: 0,
-                    activeVirtualMachines: Self.activeMachines, virtualMachineLimit: 2,
-                    cpuLimit: 10, cpuUsed: Self.cpuUsed, totalMemory: 28_672, memoryUsed: Self.memoryUsed
+                    activeVirtualMachines: state.activeMachines, virtualMachineLimit: 2,
+                    cpuLimit: 10, cpuUsed: state.cpuUsed, totalMemory: 28_672, memoryUsed: state.memoryUsed
                 )
             }
             do {
@@ -197,7 +192,7 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
             }
         } else if url.path.hasSuffix("/retire") {
             data = Data(#"{"accepted":true}"#.utf8)
-        } else if url.path == "/api/v1/jobs/cancel", let ids = Self.lock.withLock({ Self.cancelledAssignments }) {
+        } else if url.path == "/api/v1/jobs/cancel", let ids = Self.state.withLock({ $0.cancelledAssignments }) {
             data = (try? JSONEncoder.api.encode(CancelResponse(cancelled: !ids.isEmpty, cancelledAssignmentIds: ids))) ?? Data()
         } else if url.path.hasSuffix("/cancel") {
             data = Data(#"{"cancelled":true}"#.utf8)

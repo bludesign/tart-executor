@@ -2,6 +2,7 @@ import Foundation
 @testable import GitHubData
 import GitHubDomain
 import LoggingDomain
+import Synchronization
 import XCTest
 
 final class GitHubJobLookupTests: XCTestCase {
@@ -292,32 +293,32 @@ private final class JobURLProtocol: URLProtocol {
         let headers: [String: String]
     }
 
-    private static let lock = NSLock()
-    private static var responses = [StubResponse]()
-    private static var capturedRequests = [URLRequest]()
+    private struct State {
+        var responses = [StubResponse]()
+        var capturedRequests = [URLRequest]()
+    }
+
+    private static let state = Mutex(State())
 
     static var requests: [URLRequest] {
-        lock.withLock { capturedRequests }
+        state.withLock { $0.capturedRequests }
     }
 
     static func reset() {
-        lock.withLock {
-            responses = []
-            capturedRequests = []
-        }
+        state.withLock { $0 = State() }
     }
 
     static func enqueue(status: Int, body: String, headers: [String: String] = [:]) {
-        lock.withLock { responses.append(StubResponse(status: status, body: body, headers: headers)) }
+        state.withLock { $0.responses.append(StubResponse(status: status, body: body, headers: headers)) }
     }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
     override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        let response = Self.lock.withLock { () -> StubResponse? in
-            Self.capturedRequests.append(request)
-            return Self.responses.isEmpty ? nil : Self.responses.removeFirst()
+        let response = Self.state.withLock { state in
+            state.capturedRequests.append(request)
+            return state.responses.isEmpty ? nil : state.responses.removeFirst()
         }
         guard let response, let url = request.url else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))

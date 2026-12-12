@@ -9,7 +9,8 @@ final class GitHubJobContextTests: XCTestCase {
           "id":9000000001,"run_id":8000000001,"run_attempt":2,"name":"Test (macOS)",
           "workflow_name":"CI","html_url":"https://github.com/owner/repo/actions/runs/8/job/9",
           "head_branch":"feature/example","head_sha":"abc123","status":"in_progress",
-          "runner_name":"vm-two","started_at":"2026-10-29T08:00:00.123Z","labels":["runner","image"]}}
+          "runner_name":"vm-two","created_at":"2026-10-29T10:00:00+02:00",
+          "started_at":"2026-10-29T08:00:00.123456Z","labels":["runner","image"]}}
         """.utf8)
         let payload = try JSONDecoder.api.decode(WebhookResponse.self, from: body)
         let context = payload.jobContext
@@ -19,9 +20,23 @@ final class GitHubJobContextTests: XCTestCase {
         XCTAssertEqual(context.name, "Test (macOS)")
         XCTAssertEqual(context.runAttempt, 2)
         XCTAssertEqual(context.runnerName, "vm-two")
-        XCTAssertNotNil(context.startedAt)
+        let createdAt = try XCTUnwrap(context.createdAt)
+        let startedAt = try XCTUnwrap(context.startedAt)
+        XCTAssertEqual(startedAt.timeIntervalSince(createdAt), 0.123456, accuracy: 0.000001)
+        XCTAssertNil(context.completedAt)
         let roundTrip = try JSONDecoder.api.decode(GitHubJobContext.self, from: JSONEncoder.api.encode(context))
         XCTAssertEqual(roundTrip.workflowJobId, context.workflowJobId)
+    }
+
+    func testMalformedWebhookTimestampsDoNotDiscardValidDates() {
+        var job = WebhookResponse.WorkflowJobResponse(id: 42, labels: ["runner"])
+        job.created_at = "invalid"
+        job.started_at = ""
+        job.completed_at = "2026-10-29T08:00:00Z"
+        let context = WebhookResponse(action: .completed, workflow_job: job).jobContext
+        XCTAssertNil(context.createdAt)
+        XCTAssertNil(context.startedAt)
+        XCTAssertNotNil(context.completedAt)
     }
 
     func testSparseEnrichmentCannotRegressCompletionOrLoseIdentity() {

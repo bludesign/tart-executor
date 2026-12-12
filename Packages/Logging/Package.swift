@@ -14,14 +14,8 @@ let package = Package(
             "LoggingData"
         ])
     ],
-    dependencies: [
-        .package(path: "../FileSystem")
-    ],
     targets: [
-        .target(name: "LoggingData", dependencies: [
-            "LoggingDomain",
-            .product(name: "FileSystemDomain", package: "FileSystem")
-        ]),
+        .target(name: "LoggingData", dependencies: ["LoggingDomain"]),
         .target(name: "LoggingDomain")
     ]
 )

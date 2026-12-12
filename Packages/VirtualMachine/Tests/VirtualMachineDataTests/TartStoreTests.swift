@@ -26,6 +26,21 @@ final class TartStoreTests: XCTestCase {
         try second.acquireStoreOwnership()
     }
 
+    func testConcurrentAcquisitionsShareOneStoreDescriptor() async throws {
+        let home = try emptyStore()
+        let lock = TartStoreLock(home: home)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<32 {
+                group.addTask { try lock.acquire() }
+            }
+            try await group.waitForAll()
+        }
+        try withExtendedLifetime(lock) {
+            let descriptors = try lockDescriptors(in: home)
+            XCTAssertEqual(descriptors.count, 1)
+        }
+    }
+
     func testRepeatedProviderLifecyclesReleaseLockDescriptorsAndClones() async throws {
         let home = try emptyStore()
         let shell = StoreShell()
@@ -37,16 +52,7 @@ final class TartStoreTests: XCTestCase {
             XCTAssertTrue(remaining.isEmpty)
         }
 
-        // Only count this store's file descriptors. Other tests and XCTest itself can
-        // legitimately open their own files and sockets during the loop.
-        var lockFile = stat()
-        let path = home.appendingPathComponent(".tart-executor.lock").path
-        XCTAssertEqual(stat(path, &lockFile), 0)
-        let descriptors = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init)
-        let leaked = descriptors.filter { descriptor in
-            var file = stat()
-            return fstat(descriptor, &file) == 0 && file.st_dev == lockFile.st_dev && file.st_ino == lockFile.st_ino
-        }
+        let leaked = try lockDescriptors(in: home)
         XCTAssertTrue(leaked.isEmpty, "Leaked store lock descriptors \(leaked)")
         let deletions = await shell.deletions
         XCTAssertEqual(deletions.count, 100)
@@ -176,6 +182,18 @@ final class TartStoreTests: XCTestCase {
         XCTAssertEqual(removed, [vmName])
         let after = try await tart.list()
         XCTAssertEqual(after, [source])
+    }
+
+    // Other tests and XCTest can open files and sockets concurrently. Count only this store's lock.
+    private func lockDescriptors(in home: URL) throws -> [Int32] {
+        var lockFile = stat()
+        let path = home.appendingPathComponent(".tart-executor.lock").path
+        XCTAssertEqual(stat(path, &lockFile), 0)
+        let descriptors = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init)
+        return descriptors.filter { descriptor in
+            var file = stat()
+            return fstat(descriptor, &file) == 0 && file.st_dev == lockFile.st_dev && file.st_ino == lockFile.st_ino
+        }
     }
 
     private func emptyStore() throws -> URL {

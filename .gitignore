@@ -1,10 +1,7 @@
 .DS_Store
 .build
 .index-build
-**/.swiftpm/*
-!**/.swiftpm/configuration/
-**/.swiftpm/configuration/*
-!**/.swiftpm/configuration/mirrors.json
+.swiftpm/
 builds/
 DerivedData
 /.env

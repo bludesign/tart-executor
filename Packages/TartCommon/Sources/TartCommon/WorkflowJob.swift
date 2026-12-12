@@ -114,10 +114,7 @@ public struct WebhookResponse: Codable {
     public var jobContext: GitHubJobContext {
         func date(_ value: String?) -> Date? {
             guard let value else { return nil }
-            let formatter = ISO8601DateFormatter()
-            if let date = formatter.date(from: value) { return date }
-            formatter.formatOptions.insert(.withFractionalSeconds)
-            return formatter.date(from: value)
+            return try? Date.ISO8601FormatStyle().parse(value)
         }
         let job = workflow_job
         let context = GitHubJobContext(

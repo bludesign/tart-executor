@@ -467,9 +467,9 @@ All packages use Swift tools 6.4. GitHub, VirtualMachine, RouterApp and Executor
 
 ### Resolving SSH dependencies
 
-Citadel 0.7.5 refers to `Joannis/swift-nio-ssh`. The project's [SwiftPM mirror](.swiftpm/configuration/mirrors.json) selects [Wellz26's patched 0.3.8 release](https://github.com/Wellz26/swift-nio-ssh/releases/tag/0.3.8) for CVE-2026-43798. SwiftPM keeps the original URL in `Package.resolved`.
+Citadel 0.12.1 and the SSH package use [Wellz26's swift-nio-ssh 0.3.8](https://github.com/Wellz26/swift-nio-ssh/releases/tag/0.3.8) for the CVE-2026-43798 fix. The client calls `connect(on:settings:)` on the channel's event loop so handler installation runs on the correct thread and the connection waits for authentication.
 
-SwiftPM reads the mirror configuration from the package being built. Keep the relative links to the root configuration when running or adding standalone packages that depend on SSH.
+Citadel sets a 10-second login deadline per connection. During VM startup the executor makes up to three attempts, waiting two seconds between attempts. Run `TART_EXECUTOR_INTEGRATION_TESTS=1 swift test --package-path Packages/SSH` to include the loopback test for Citadel's login deadline.
 
 ### Linting the Codebase with SwiftLint
 
