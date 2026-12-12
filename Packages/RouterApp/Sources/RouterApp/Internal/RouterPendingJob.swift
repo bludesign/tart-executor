@@ -14,8 +14,21 @@ final class RouterPendingJob: Identifiable {
     let pinnedHostname: String?
     let receivedAt = Date()
     private(set) var sentAt: Date?
+    /// A transport failure can happen after admission. Block further sends until inventory
+    /// confirms whether this host created the runner.
+    var uncertainHost: TartHost?
+    var missingSince: Date?
+    var delivery: Task<Bool, Never>?
+    var cancellationRequested = false
+    var lastFailedHost: String?
+    /// Only raw workflow events and exact GitHub job lookups may set this binding.
+    var confirmedRunnerName: String?
+    /// This creator's VM is busy with another job. Don't mistake it for a new placement.
+    var displacedRunner: (host: String, name: String)?
     var sentToHost: TartHost? {
         didSet {
+            uncertainHost = nil
+            missingSince = nil
             sentAt = sentToHost != nil ? Date() : nil
         }
     }
@@ -37,7 +50,9 @@ final class RouterPendingJob: Identifiable {
     }
 
     func hostCanRun(_ host: TartHost, requirements: ResourceRequirements) -> Bool {
-        if let pinnedHostname, host.hostname != pinnedHostname {
+        if !workflowJob.hasValidResourceLabels || displacedRunner?.host == host.hostname {
+            return false
+        } else if let pinnedHostname, host.hostname != pinnedHostname {
             return false
         } else if let jobMemory = requirements.memory, let hostMemory = host.memoryLimit, jobMemory > hostMemory {
             return false

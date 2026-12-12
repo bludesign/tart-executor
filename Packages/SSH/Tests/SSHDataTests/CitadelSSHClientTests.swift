@@ -1,0 +1,229 @@
+import Darwin
+import LoggingDomain
+import NIOCore
+import NIOPosix
+import NIOSSH
+import struct os.OSAllocatedUnfairLock
+@testable import SSHData
+import SSHDomain
+import XCTest
+
+final class CitadelSSHClientTests: XCTestCase {
+    func testAuthenticatedConnectionOutlivesHandshakeTimeout() async throws {
+        let observer = ConnectionObserver()
+        let server = try await listenForAuthentication(observer: observer)
+        defer { server.close(promise: nil) }
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .seconds(1))
+        let connection = try await client.connect(host: "127.0.0.1", username: "local", password: "test")
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(observer.snapshot.closed, 0)
+        try await connection.close()
+        try await waitUntil { observer.snapshot.closed == 1 }
+    }
+
+    func testRejectedAuthenticationClosesChannelPromptly() async throws {
+        let observer = ConnectionObserver()
+        let server = try await listenForAuthentication(observer: observer)
+        defer { server.close(promise: nil) }
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .seconds(3))
+        do {
+            let connection = try await client.connect(host: "127.0.0.1", username: "local", password: "invalid")
+            try await connection.close()
+            XCTFail("Unexpected authentication")
+        } catch {
+            XCTAssertFalse(error is SSHHandshakeError)
+        }
+        try await waitUntil { observer.snapshot.closed == 1 }
+    }
+
+    private func listenForAuthentication(observer: ConnectionObserver) async throws -> Channel {
+        try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .childChannelInitializer { channel in
+                channel.closeFuture.whenComplete { _ in observer.state.withLock { $0.closed += 1 } }
+                return channel.eventLoop.makeCompletedFuture {
+                    let configuration = SSHServerConfiguration(
+                        hostKeys: [.init(ed25519Key: .init())],
+                        userAuthDelegate: LoopbackAuthentication()
+                    )
+                    try channel.pipeline.syncOperations.addHandler(NIOSSHHandler(
+                        role: .server(configuration),
+                        allocator: channel.allocator,
+                        inboundChildChannelInitializer: nil
+                    ))
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+    }
+
+    func testStalledPeerTimesOutBeforeAndAfterSendingAnImmediateBanner() async throws {
+        for sendBanner in [false, true] {
+            let observer = ConnectionObserver()
+            let server = try await listen(observer: observer, sendBanner: sendBanner)
+            defer { server.close(promise: nil) }
+            let port = try XCTUnwrap(server.localAddress?.port)
+            let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .milliseconds(250))
+            let began = ContinuousClock.now
+            try await expectTimeout(client)
+            XCTAssertLessThan(began.duration(to: .now), .seconds(2))
+            try await waitUntil { observer.snapshot.closed == 1 }
+            XCTAssertEqual(observer.snapshot.sawKeyExchange, sendBanner)
+        }
+    }
+
+    func testCancellationInterruptsStalledAuthenticationAndClosesChannel() async throws {
+        let observer = ConnectionObserver()
+        let server = try await listen(observer: observer, sendBanner: true)
+        defer { server.close(promise: nil) }
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .seconds(30))
+        let attempt = Task {
+            _ = try await client.connect(host: "127.0.0.1", username: "unused", password: "unused")
+        }
+        try await waitUntil { observer.snapshot.sawKeyExchange }
+        let began = ContinuousClock.now
+        attempt.cancel()
+        do {
+            try await attempt.value
+            XCTFail("Unexpected authentication")
+        } catch is CancellationError {}
+        try await waitUntil { observer.snapshot.closed == 1 }
+        XCTAssertLessThan(began.duration(to: .now), .seconds(2))
+    }
+
+    func testRepeatedTimeoutsReleaseSocketsAndReuseThreads() async throws {
+        let observer = ConnectionObserver()
+        let server = try await listen(observer: observer, sendBanner: false)
+        defer { server.close(promise: nil) }
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let client = CitadelSSHClient(logger: SilentLogger(), port: port, handshakeTimeout: .milliseconds(20))
+        try await expectTimeout(client)
+        try await waitUntil { observer.snapshot.closed == 1 }
+        let before = try nioThreadCount()
+        XCTAssertGreaterThan(before, 0)
+        let open = descriptorCount()
+        for _ in 0..<100 {
+            try await expectTimeout(client)
+        }
+        try await waitUntil { observer.snapshot.closed == 101 }
+        XCTAssertEqual(try nioThreadCount(), before)
+        XCTAssertLessThanOrEqual(descriptorCount(), open + 2)
+    }
+
+    private func expectTimeout(_ client: CitadelSSHClient) async throws {
+        do {
+            _ = try await client.connect(host: "127.0.0.1", username: "unused", password: "unused")
+            XCTFail("Unexpected authentication")
+        } catch SSHHandshakeError.timedOut {}
+    }
+
+    private func listen(observer: ConnectionObserver, sendBanner: Bool) async throws -> Channel {
+        try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .childChannelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(StalledPeer(observer: observer, sendBanner: sendBanner))
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+    }
+
+    private func waitUntil(_ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !predicate() {
+            guard ContinuousClock.now < deadline else { return XCTFail("Expected loopback event") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    private func descriptorCount() -> Int {
+        (0..<1_024).filter { fcntl(Int32($0), F_GETFD) >= 0 }.count
+    }
+
+    private func nioThreadCount() throws -> Int {
+        var result: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        XCTAssertEqual(task_threads(mach_task_self_, &result, &count), KERN_SUCCESS)
+        let threads = try XCTUnwrap(result)
+        defer {
+            let bytes = Int(count) * MemoryLayout<thread_t>.stride
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: threads)), vm_size_t(bytes))
+        }
+        return (0..<Int(count)).filter { index in
+            let thread = threads[index]
+            defer { mach_port_deallocate(mach_task_self_, thread) }
+            guard let handle = pthread_from_mach_thread_np(thread) else { return false }
+            var name = [CChar](repeating: 0, count: 128)
+            return pthread_getname_np(handle, &name, name.count) == 0 && String(cString: name).lowercased().contains("nio")
+        }.count
+    }
+}
+
+private struct LoopbackAuthentication: NIOSSHServerUserAuthenticationDelegate {
+    let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = .password
+
+    func requestReceived(
+        request: NIOSSHUserAuthenticationRequest,
+        responsePromise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>
+    ) {
+        guard request.username == "local", case .password(.init(password: "test")) = request.request else {
+            return responsePromise.succeed(.failure)
+        }
+        responsePromise.succeed(.success)
+    }
+}
+
+private final class ConnectionObserver: Sendable {
+    struct State {
+        var closed = 0
+        var sawKeyExchange = false
+    }
+    let state = OSAllocatedUnfairLock(initialState: State())
+    var snapshot: State { state.withLock { $0 } }
+}
+
+/// A loopback-only TCP peer. It can send a banner but never negotiates credentials.
+private final class StalledPeer: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
+    private let observer: ConnectionObserver
+    private let sendBanner: Bool
+    private var input = ByteBuffer()
+
+    init(observer: ConnectionObserver, sendBanner: Bool) {
+        self.observer = observer
+        self.sendBanner = sendBanner
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+        if sendBanner {
+            let banner = ByteBuffer(string: "SSH-2.0-LoopbackTest\r\n")
+            context.writeAndFlush(wrapOutboundOut(banner), promise: nil)
+        }
+        let channel = context.channel
+        // A regression should fail the test rather than hanging the test process.
+        let expiry = channel.eventLoop.scheduleTask(in: .seconds(3)) { channel.close(promise: nil) }
+        channel.closeFuture.whenComplete { _ in expiry.cancel() }
+    }
+
+    func channelRead(context _: ChannelHandlerContext, data: NIOAny) {
+        var buffer = unwrapInboundIn(data)
+        input.writeBuffer(&buffer)
+        // The binary key exchange after the client's identification proves it
+        // received the server banner even when sent immediately at accept time.
+        if let newline = input.readableBytesView.firstIndex(of: 10), newline + 1 < input.writerIndex {
+            observer.state.withLock { $0.sawKeyExchange = true }
+        }
+    }
+
+    func channelInactive(context _: ChannelHandlerContext) {
+        observer.state.withLock { $0.closed += 1 }
+    }
+}
+
+private struct SilentLogger: Logger {
+    func info(_: String, parameters _: [String: String]?) {}
+    func error(_: String, parameters _: [String: String]?) {}
+}

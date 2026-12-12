@@ -28,6 +28,14 @@ public struct WorkflowJob: Codable, Identifiable, Hashable {
         intValue(forLabel: "minMemory")
     }
 
+    /// Absent overrides use host or image defaults. A malformed or ambiguous override must
+    /// never be interpreted differently by two processes with different Set iteration order.
+    public var hasValidResourceLabels: Bool {
+        ["cpu", "memory", "minCpu", "minMemory"].allSatisfy { key in
+            !labels.contains { $0.hasPrefix(key + ":") } || intValue(forLabel: key) != nil
+        }
+    }
+
     public init(id: Int, action: WorkflowAction, labels: Set<String>, github: GitHubJobContext? = nil) {
         self.id = id
         self.action = action
@@ -40,10 +48,11 @@ public struct WorkflowJob: Codable, Identifiable, Hashable {
     }
 
     private func intValue(forLabel label: String) -> Int? {
-        guard let memoryArray = labels.first(where: { $0.starts(with: "\(label):") })?.components(separatedBy: ":"), memoryArray.count == 2 else {
-            return nil
-        }
-        return memoryArray.last.flatMap { Int($0) }
+        let prefix = label + ":"
+        let matches = labels.filter { $0.hasPrefix(prefix) }
+        guard matches.count == 1, let raw = matches.first?.dropFirst(prefix.count),
+              raw.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Int(raw), value > 0 else { return nil }
+        return value
     }
 }
 

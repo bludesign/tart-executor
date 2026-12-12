@@ -6,9 +6,15 @@ import SSHDomain
 private enum GitHubActionsRunnerSSHConnectionHandlerError: LocalizedError {
     case organizationNameUnavailable
     case invalidRunnerURL
+    case registrationUnconfirmed
+    case monitorDisconnected
 
     var errorDescription: String? {
         switch self {
+        case .registrationUnconfirmed:
+            return "Runner registration could not be confirmed"
+        case .monitorDisconnected:
+            return "Runner monitor disconnected before receiving the job-start marker"
         case .organizationNameUnavailable:
             return "The organization name is unavailable"
         case .invalidRunnerURL:
@@ -35,7 +41,6 @@ public final class GitHubActionsRunnerSSHConnectionHandler: VirtualMachineSSHCon
         self.configuration = configuration
     }
 
-    // swiftlint:disable:next function_body_length
     public func didConnect(to virtualMachine: VirtualMachine, through connection: SSHConnection) async throws {
         let runnerURL = try await getRunnerURL()
         let appAccessToken = try await client.getAppAccessToken(runnerScope: configuration.runnerScope)
@@ -47,73 +52,135 @@ public final class GitHubActionsRunnerSSHConnectionHandler: VirtualMachineSSHCon
             with: appAccessToken,
             runnerScope: configuration.runnerScope
         )
-        let startRunnerScriptFilePath = "~/start-runner.sh"
-        try await connection.executeCommand("touch \(startRunnerScriptFilePath)")
+        let terminator = "TART_RUNNER_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let script = setupScript(
+            name: virtualMachine.name,
+            labels: virtualMachine.runnerLabels ?? configuration.runnerLabels,
+            url: runnerURL,
+            downloadURL: runnerDownloadURL,
+            token: runnerToken.rawValue
+        )
         try await connection.executeCommand("""
-cat > \(startRunnerScriptFilePath) << EOF
-#!/bin/zsh
-ACTIONS_RUNNER_ARCHIVE=./actions-runner.tar.gz
-ACTIONS_RUNNER_DIRECTORY=~/actions-runner
+        set -e
+        umask 077
+        mkdir -p "$HOME/.tartelet"
+        rm -f "$HOME/.tartelet/registered" "$HOME/.tartelet/activate" "$HOME/.tartelet/busy"
+        cat > "$HOME/start-runner.sh" <<'\(terminator)'
+        \(script)
+        \(terminator)
+        chmod 700 "$HOME/start-runner.sh"
+        open -a Terminal "$HOME/start-runner.sh"
+        """)
+        // Terminal launches asynchronously. Require a marker from successful config.sh,
+        // and hold run.sh until the host has disarmed the startup deadline.
+        let registration = try await connection.readCommandOutput("""
+        while [ ! -f "$HOME/.tartelet/registered" ]; do sleep 1; done
+        cat "$HOME/.tartelet/registered"
+        """)
+        guard registration == virtualMachine.name else {
+            throw GitHubActionsRunnerSSHConnectionHandlerError.registrationUnconfirmed
+        }
+    }
 
-# Ensure the virtual machine is restarted when a job is done.
-set -e pipefail
-function onexit {
-  sudo shutdown -h now
-}
-trap onexit EXIT
+    public func waitForJobStart(through connection: SSHConnection) async throws -> Bool {
+        let result = try await connection.readCommandOutput("""
+        set -e
+        touch "$HOME/.tartelet/activate"
+        while [ ! -f "$HOME/.tartelet/busy" ]; do sleep 1; done
+        printf busy
+        """)
+        guard result == "busy" else {
+            throw GitHubActionsRunnerSSHConnectionHandlerError.monitorDisconnected
+        }
+        return true
+    }
 
-# Wait until we can connect to GitHub.
-until curl -Is https://github.com &>/dev/null; do :; done
+    public func confirmIdle(of virtualMachine: VirtualMachine, through connection: SSHConnection) async throws -> Bool {
+        let owner = try await connection.readCommandOutput("""
+        # Runner.Worker can already be alive before the job-start hook executes.
+        # Only pgrep's explicit no-match result counts. Errors are inconclusive.
+        pgrep -x Runner.Worker >/dev/null
+        if [ "$?" -eq 1 ] && [ -f "$HOME/.tartelet/registered" ] && [ ! -e "$HOME/.tartelet/busy" ]; then
+          cat "$HOME/.tartelet/registered"
+        fi
+        """)
+        // A stale DHCP or ARP entry might have connected us to a different VM.
+        return owner == virtualMachine.name
+    }
 
-# Download the runner if the runner directory and
-# archive does not already exist.
-if [ ! -d \\$ACTIONS_RUNNER_DIRECTORY ]; then
-  if [ ! -f \\$ACTIONS_RUNNER_ARCHIVE ]; then
-    curl -o \\$ACTIONS_RUNNER_ARCHIVE -L "\(runnerDownloadURL)"
-    # Unarchive the runner.
-    mkdir -p \\$ACTIONS_RUNNER_DIRECTORY
-    tar xzf \\$ACTIONS_RUNNER_ARCHIVE --directory \\$ACTIONS_RUNNER_DIRECTORY
-  fi
-fi
+    func setupScript(name: String, labels: String, url: URL, downloadURL: URL, token: String) -> String {
+        // Quote each interpolated value independently of the quoted SSH heredoc.
+        func literal(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
 
-# Holds environment passed to runner.
-RUNNER_ENV=""
+        return #"""
+        #!/bin/zsh
+        set -eo pipefail
+        trap 'sudo -n shutdown -h now' EXIT
+        original_umask=$(umask)
+        umask 077
+        state="$HOME/.tartelet"
+        archive="$HOME/actions-runner.tar.gz"
+        runner="$HOME/actions-runner"
+        rm -f "$HOME/start-runner.sh"
 
-# Configure pre-run script.
-PRE_RUN_SCRIPT_PATH="\\$HOME/.tartelet/pre-run.sh"
-if [ -f "\\$PRE_RUN_SCRIPT_PATH" ]; then
-  RUNNER_ENV="\\${RUNNER_ENV}ACTIONS_RUNNER_HOOK_JOB_STARTED=\\${PRE_RUN_SCRIPT_PATH}\n"
-fi
+        curl -fsSI --connect-timeout 5 --max-time 10 --retry 8 --retry-all-errors \
+          --retry-delay 2 --retry-max-time 90 https://github.com >/dev/null
+        if [ ! -x "$runner/config.sh" ] || [ ! -x "$runner/run.sh" ]; then
+          if [ ! -f "$archive" ]; then
+            curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 \
+              -o "$archive" \#(literal(downloadURL.absoluteString))
+          fi
+          mkdir -p "$runner"
+          tar xzf "$archive" --directory "$runner"
+        fi
 
-# Configure post-run script.
-POST_RUN_SCRIPT_PATH="\\$HOME/.tartelet/post-run.sh"
-if [ -f "\\$POST_RUN_SCRIPT_PATH" ]; then
-  RUNNER_ENV="\\${RUNNER_ENV}ACTIONS_RUNNER_HOOK_JOB_COMPLETED=\\${POST_RUN_SCRIPT_PATH}\n"
-fi
+        cat > "$state/job-started.sh" <<'JOB_STARTED'
+        #!/bin/zsh
+        set -e
+        touch "$HOME/.tartelet/busy"
+        if [ -f "$HOME/.tartelet/pre-run.sh" ]; then
+          if [ -x "$HOME/.tartelet/pre-run.sh" ]; then
+            exec "$HOME/.tartelet/pre-run.sh"
+          fi
+          exec /bin/bash "$HOME/.tartelet/pre-run.sh"
+        fi
+        JOB_STARTED
+        chmod 700 "$state/job-started.sh"
 
-# Create .env file in runner's diectory.
-if [ "\\$RUNNER_ENV" != "" ]; then
-  echo \\$RUNNER_ENV > \\$ACTIONS_RUNNER_DIRECTORY/.env
-fi
+        cd "$runner"
+        ./config.sh \
+          --url \#(literal(url.absoluteString)) \
+          --unattended --ephemeral --replace \
+          --labels \#(literal(labels)) \
+          --name \#(literal(name)) \
+          --runnergroup \#(literal(configuration.runnerGroup)) \
+          --work "_work" \
+          --token \#(literal(token)) \#(configuration.runnerDisableUpdates ? "--disableupdate" : "")
 
-# Configure and run the runner.
-cd \\$ACTIONS_RUNNER_DIRECTORY
-./config.sh\\\\
-  --url "\(runnerURL)"\\\\
-  --unattended\\\\
-  --ephemeral\\\\
-  --replace\\\\
-  --labels "\(virtualMachine.runnerLabels ?? configuration.runnerLabels)"\\\\
-  --name "\(virtualMachine.name)"\\\\
-  --runnergroup "\(configuration.runnerGroup)"\\\\
-  --work "_work"\\\\
-  --token "\(runnerToken.rawValue)"\\\\
-  \(configuration.runnerDisableUpdates ? "--disableupdate" : "")
-./run.sh
-EOF
-""")
-        try await connection.executeCommand("chmod +x \(startRunnerScriptFilePath)")
-        try await connection.executeCommand("open -a Terminal \(startRunnerScriptFilePath)")
+        # Preserve other runner settings from the image and the user's existing hooks.
+        export ACTIONS_RUNNER_HOOK_JOB_STARTED="$state/job-started.sh"
+        touch .env
+        sed -i '' '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/d' .env
+        printf '\nACTIONS_RUNNER_HOOK_JOB_STARTED=%s\n' "$ACTIONS_RUNNER_HOOK_JOB_STARTED" >> .env
+        if [ -f "$state/post-run.sh" ]; then
+          sed -i '' '/^ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/d' .env
+          printf 'ACTIONS_RUNNER_HOOK_JOB_COMPLETED=%s\n' "$state/post-run.sh" >> .env
+        fi
+
+        printf '%s' \#(literal(name)) > "$state/registered.tmp"
+        mv "$state/registered.tmp" "$state/registered"
+        for attempt in {1..60}; do
+          if [ -f "$state/activate" ]; then
+            umask "$original_umask"
+            ./run.sh
+            exit
+          fi
+          sleep 1
+        done
+        exit 1
+        """#
     }
 }
 

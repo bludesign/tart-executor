@@ -46,3 +46,25 @@ public struct CancelResponse: Codable {
         self.cancelledCount = cancelledCount
     }
 }
+
+/// Sent by the router for a specific executor allocation after its creator job finishes.
+public struct RetireRunnerRequest: Codable, Sendable {
+    public let vmName: String
+
+    public init(vmName: String) {
+        self.vmName = vmName
+    }
+}
+
+/// A lifecycle event from a webhook or an exact GitHub lookup, independent of display enrichment.
+public struct RunnerEvent: Codable, Sendable {
+    public let jobId: Int
+    public let runnerName: String
+    public let completed: Bool
+
+    public init(jobId: Int, runnerName: String, completed: Bool) {
+        self.jobId = jobId
+        self.runnerName = runnerName
+        self.completed = completed
+    }
+}

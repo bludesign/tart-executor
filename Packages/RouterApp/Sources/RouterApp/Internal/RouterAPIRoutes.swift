@@ -85,9 +85,13 @@ extension RouterServer {
             guard let id = request.routeParameters["id", of: Int.self] else {
                 return .jsonError("Invalid job id", statusCode: .badRequest)
             }
-            let cancelled = await jobHandler.cancelJob(id: id)
-            let response = CancelResponse(cancelled: cancelled, cancelledCount: cancelled ? 1 : 0)
-            return .json(response, statusCode: cancelled ? .ok : .notFound, encoder: apiEncoder)
+            do {
+                let cancelled = try await jobHandler.cancelJob(id: id)
+                let response = CancelResponse(cancelled: cancelled, cancelledCount: cancelled ? 1 : 0)
+                return .json(response, statusCode: cancelled ? .ok : .notFound, encoder: apiEncoder)
+            } catch {
+                return .jsonError("Dispatch suspended. Retry cancellation to confirm executor cleanup.", statusCode: .badGateway)
+            }
         }
 
         await server.appendRoute("POST /api/v1/jobs/cancel") { [weak self] request in
@@ -96,8 +100,11 @@ extension RouterServer {
             do {
                 let bodyData = try await request.bodyData
                 let cancelRequest = try apiDecoder.decode(CancelJobsRequest.self, from: bodyData)
-                await jobHandler.cancelJobsWithLabels(cancelRequest.labels)
-                return .json(CancelResponse(cancelled: true), encoder: apiEncoder)
+                guard !cancelRequest.labels.isEmpty else { return .jsonError("Missing labels", statusCode: .badRequest) }
+                guard let cancelled = await jobHandler.cancelJobsWithLabels(cancelRequest.labels) else {
+                    return .jsonError("Matching jobs removed from router queue. Some executor cancellations could not be confirmed.", statusCode: .badGateway)
+                }
+                return .json(CancelResponse(cancelled: cancelled), encoder: apiEncoder)
             } catch {
                 return .jsonError("Invalid request body", statusCode: .badRequest)
             }
@@ -155,6 +162,13 @@ extension RouterServer {
                 github: dispatchRequest.github
             )
             switch outcome {
+            case .invalidResources:
+                return .jsonError("Invalid or conflicting resource labels", statusCode: .unprocessableContent)
+            case let .uncertain(hostname):
+                return .json(RouterDispatchResponse(
+                    started: false, jobId: dispatchRequest.id, sentToHost: hostname, forced: force,
+                    reason: .uncertain, message: "Delivery is unconfirmed. Checking executor inventory before retrying."
+                ), encoder: apiEncoder)
             case let .sent(hostname):
                 let response = RouterDispatchResponse(
                     started: true,
@@ -170,7 +184,7 @@ extension RouterServer {
                     sentToHost: sentToHost,
                     forced: force,
                     reason: .alreadyTracked,
-                    message: "The router already tracks this job as \(action.rawValue). Pass force to place it again."
+                    message: "The router already tracks this job as \(action.rawValue). Check its executor before dispatching again."
                 )
                 return .json(response, statusCode: .conflict, encoder: apiEncoder)
             case .noHostAvailable:

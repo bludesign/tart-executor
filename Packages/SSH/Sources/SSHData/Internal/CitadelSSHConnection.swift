@@ -7,6 +7,7 @@ struct CitadelSSHConnection: SSHConnection {
     let logger: Logger
 
     func executeCommand(_ command: String) async throws {
+        try Task.checkCancellation()
         let outputs = try await client.executeCommandStream(command, inShell: false)
         for try await output in outputs {
             switch output {
@@ -18,6 +19,15 @@ struct CitadelSSHConnection: SSHConnection {
                 logger.error(string)
             }
         }
+        // Cancellation can finish an AsyncThrowingStream without throwing.
+        try Task.checkCancellation()
+    }
+
+    func readCommandOutput(_ command: String) async throws -> String {
+        try Task.checkCancellation()
+        let output = try await client.executeCommand(command, maxResponseSize: 4_096)
+        try Task.checkCancellation()
+        return String(buffer: output)
     }
 
     func close() async throws {

@@ -82,22 +82,19 @@ public final class RouterServer {
                     results.append(result)
                 }
 
-                let pendingJobs = await jobHandler.pendingJobs
-                let pendingJobsUnsent = await jobHandler.pendingJobsUnsent
-                let pendingJobsQueued = await jobHandler.pendingJobsQueued
-                let availableVirtualMachines = await jobHandler.availableVirtualMachines
-                let availableHosts = await jobHandler.availableHosts
-
-                results.append("tart_router_pending_jobs{hostname=\"\(hostname)\"} \(pendingJobs)")
-                results.append("tart_router_pending_jobs_unsent{hostname=\"\(hostname)\"} \(pendingJobsUnsent)")
-                results.append("tart_router_pending_jobs_queued{hostname=\"\(hostname)\"} \(pendingJobsQueued)")
-                results.append("tart_router_available_virtual_machines{hostname=\"\(hostname)\"} \(availableVirtualMachines)")
-                results.append("tart_router_available_hosts{hostname=\"\(hostname)\"} \(availableHosts)")
+                let counts = await jobHandler.statusCounts()
+                results.append("tart_router_pending_jobs{hostname=\"\(hostname)\"} \(counts.pendingJobs)")
+                results.append("tart_router_pending_jobs_unsent{hostname=\"\(hostname)\"} \(counts.pendingJobsUnsent)")
+                results.append("tart_router_pending_jobs_queued{hostname=\"\(hostname)\"} \(counts.pendingJobsQueued)")
+                results.append("tart_router_available_virtual_machines{hostname=\"\(hostname)\"} \(counts.availableVirtualMachines)")
+                results.append("tart_router_available_hosts{hostname=\"\(hostname)\"} \(counts.availableHosts)")
 
                 return results
             }
             let status = strings.joined(separator: "\n")
-            return .init(statusCode: .ok, headers: [.init(rawValue: "Content-Type"): "text/plain; version=0.0.4"], body: Data(status.utf8))
+            var response = HTTPResponse(statusCode: .ok, body: Data(status.utf8))
+            response.headers[.contentType] = "text/plain; version=0.0.4"
+            return response
         }
 
         await server.appendRoute("POST /runner") { [weak self] _ in
@@ -129,6 +126,9 @@ public final class RouterServer {
                     ])
                     return .init(statusCode: .ok)
                 }
+                if workflowJob.action == .queued, !workflowJob.hasValidResourceLabels {
+                    return .jsonError("Invalid or conflicting resource labels", statusCode: .unprocessableContent)
+                }
                 let job = RouterPendingJob(
                     workflowJob: workflowJob,
                     headers: request.headers.reduce(into: [:]) { headers, element in
@@ -140,7 +140,7 @@ public final class RouterServer {
                 )
                 let context = webhookResponse.jobContext
                 Task { [jobHandler] in await jobHandler.broadcastObservations([context]) }
-                await jobHandler.handleJob(job: job)
+                await jobHandler.handleJob(job: job, runnerName: webhookResponse.workflow_job.runner_name)
                 return .init(statusCode: .ok)
             } catch {
                 throw error

@@ -11,6 +11,7 @@ struct ExecutorJobPlan: Sendable {
 }
 
 enum ExecutorJobPlanError: LocalizedError, Sendable {
+    case invalidResources
     /// The job does not carry every label this executor is configured to answer for.
     case missingRunnerLabels(required: Set<String>, actual: Set<String>)
     /// After removing the configured labels and the `cpu:`/`memory:` overrides, the job must be
@@ -19,6 +20,8 @@ enum ExecutorJobPlanError: LocalizedError, Sendable {
 
     var errorDescription: String? {
         switch self {
+        case .invalidResources:
+            return "Each CPU or memory override must contain a single positive integer"
         case let .missingRunnerLabels(required, actual):
             let requiredLabels = required.sorted().joined(separator: ",")
             let actualLabels = actual.sorted().joined(separator: ",")
@@ -44,6 +47,7 @@ struct ExecutorJobPlanner: Sendable {
         guard runnerLabels.isSubset(of: workflowJob.labels) else {
             throw ExecutorJobPlanError.missingRunnerLabels(required: runnerLabels, actual: workflowJob.labels)
         }
+        guard workflowJob.hasValidResourceLabels else { throw ExecutorJobPlanError.invalidResources }
 
         let workflowSet = workflowJob.filteredLabels.subtracting(runnerLabels)
         guard workflowSet.count == 1, let imageName = workflowSet.first else {

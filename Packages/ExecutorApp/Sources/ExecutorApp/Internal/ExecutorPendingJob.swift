@@ -9,7 +9,10 @@ final class ExecutorPendingJob: Identifiable {
     let isHeadless: Bool
     let cpu: Int?
     let memory: Int?
-    var didStart = false
+    // A handoff transfers this exact allocation. A failed VM cannot leave a boolean set forever.
+    var reservation: UUID?
+    var needsStatusCheck = false
+    var didStart: Bool { reservation != nil }
     let queuedAt = Date()
 
     var id: Int {

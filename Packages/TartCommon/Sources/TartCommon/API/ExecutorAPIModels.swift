@@ -12,7 +12,7 @@ public enum ExecutorJobState: String, Codable, Sendable {
 }
 
 /// A single job as tracked by the executor.
-public struct ExecutorJobDTO: Codable {
+public struct ExecutorJobDTO: Codable, Sendable {
     public let id: Int
     public let action: WorkflowAction
     public let state: ExecutorJobState
@@ -26,6 +26,9 @@ public struct ExecutorJobDTO: Codable {
     public let queuedAt: Date?
     public let startedAt: Date?
     public let github: GitHubJobContext?
+    /// A positive assignment from a lifecycle event. The VM name still identifies its creator.
+    public let assignedJobId: Int?
+    public let vmState: String?
 
     public init(
         id: Int,
@@ -40,7 +43,9 @@ public struct ExecutorJobDTO: Codable {
         vmUUID: String?,
         queuedAt: Date?,
         startedAt: Date?,
-        github: GitHubJobContext? = nil
+        github: GitHubJobContext? = nil,
+        assignedJobId: Int? = nil,
+        vmState: String? = nil
     ) {
         self.id = id
         self.action = action
@@ -55,11 +60,13 @@ public struct ExecutorJobDTO: Codable {
         self.queuedAt = queuedAt
         self.startedAt = startedAt
         self.github = github
+        self.assignedJobId = assignedJobId
+        self.vmState = vmState
     }
 }
 
 /// Response for `GET /api/v1/jobs`.
-public struct ExecutorJobsResponse: Codable {
+public struct ExecutorJobsResponse: Codable, Sendable {
     public let jobs: [ExecutorJobDTO]
 
     public init(jobs: [ExecutorJobDTO]) {
@@ -69,6 +76,8 @@ public struct ExecutorJobsResponse: Codable {
 
 /// Why a dispatch did not start a virtual machine. Absent when one was started.
 public enum DispatchSkipReason: String, Codable {
+    /// The host may have accepted the request. The router is checking ownership.
+    case uncertain
     /// A virtual machine for this job id already exists on this executor. Never overridden by
     /// `force` — cancel the job first if a replacement machine is really wanted.
     case virtualMachineExists = "virtual_machine_exists"
@@ -248,6 +257,9 @@ public struct ExecutorPauseState: Codable {
 public struct ExecutorStatusResponse: Codable {
     public let hostname: String
     public let paused: Bool?
+    public let startupComplete: Bool?
+    public let cleanupFailedVMs: [String]?
+    public let readyForMaintenance: Bool?
     public let inProgressJobs: Int
     public let pendingJobs: Int
     public let startedPendingJobs: Int
@@ -282,7 +294,10 @@ public struct ExecutorStatusResponse: Codable {
         diskTotalBytes: Int64? = nil,
         diskFreeBytes: Int64? = nil,
         diskUsedBytes: Int64? = nil,
-        paused: Bool? = nil
+        paused: Bool? = nil,
+        startupComplete: Bool? = nil,
+        cleanupFailedVMs: [String]? = nil,
+        readyForMaintenance: Bool? = nil
     ) {
         self.hostname = hostname
         self.inProgressJobs = inProgressJobs
@@ -300,6 +315,9 @@ public struct ExecutorStatusResponse: Codable {
         self.diskFreeBytes = diskFreeBytes
         self.diskUsedBytes = diskUsedBytes
         self.paused = paused
+        self.startupComplete = startupComplete
+        self.cleanupFailedVMs = cleanupFailedVMs
+        self.readyForMaintenance = readyForMaintenance
     }
 }
 
@@ -333,6 +351,9 @@ public struct ExecutorSettingsResponse: Codable {
     public let totalMemory: Int
     public let loggingEndpoint: String?
     public let authEnabled: Bool
+    public let provisioningTimeoutSeconds: Int?
+    public let startupTimeoutSeconds: Int?
+    public let idleTimeoutSeconds: Int?
 
     public init(
         hostname: String,
@@ -350,7 +371,10 @@ public struct ExecutorSettingsResponse: Codable {
         cpuLimit: Int,
         totalMemory: Int,
         loggingEndpoint: String?,
-        authEnabled: Bool
+        authEnabled: Bool,
+        provisioningTimeoutSeconds: Int? = nil,
+        startupTimeoutSeconds: Int? = nil,
+        idleTimeoutSeconds: Int? = nil
     ) {
         self.hostname = hostname
         self.numberOfMachines = numberOfMachines
@@ -368,5 +392,8 @@ public struct ExecutorSettingsResponse: Codable {
         self.totalMemory = totalMemory
         self.loggingEndpoint = loggingEndpoint
         self.authEnabled = authEnabled
+        self.provisioningTimeoutSeconds = provisioningTimeoutSeconds
+        self.startupTimeoutSeconds = startupTimeoutSeconds
+        self.idleTimeoutSeconds = idleTimeoutSeconds
     }
 }

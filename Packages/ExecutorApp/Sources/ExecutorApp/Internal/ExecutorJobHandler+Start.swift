@@ -3,12 +3,9 @@ import LoggingDomain
 import TartCommon
 import VirtualMachineDomain
 
-// Internal so `ExecutorJobHandler+Dispatch` can start a machine for a job the executor
-// never received a webhook for.
 extension ExecutorJobHandler {
-    /// Creates and boots a machine for the job. Returns the machine's name. The assignment to
-    /// `activeJobs` happens synchronously before returning, which is what makes the
-    /// check-then-start in `dispatch` safe.
+    /// Reserve the slot before suspending. A single task owns provisioning, running and
+    /// teardown, including when the caller cancels before Tart launches.
     @discardableResult
     func start(pendingJob: ExecutorPendingJob) -> String {
         rememberContext(pendingJob.workflowJob.github ?? .init(workflowJobId: String(pendingJob.id)))
@@ -16,75 +13,129 @@ extension ExecutorJobHandler {
             return existingJob.vmName
         }
         cancelPendingJobRetry(id: pendingJob.id)
-        logger.info("Job Executor Starting", pendingJob: pendingJob)
-        pendingJob.didStart = true
-        let runnerLabels = pendingJob.workflowJob.labels.joined(separator: ",")
         let uuid = UUID()
-        let vmName = "\(ExecutorConstants.virtualMachineNamePrefix)\(pendingJob.workflowJob.id)-\(uuid.uuidString)"
-        createdJobIDs[vmName] = pendingJob.id
-        let task = Task { [weak self, logger, virtualMachineProvider] in
-            do {
-                logger.info("Virtual Machine Creating", pendingJob: pendingJob, uuid: uuid)
-                let virtualMachine = try await virtualMachineProvider.createVirtualMachine(
-                    imageName: pendingJob.imageName,
-                    name: vmName,
-                    runnerLabels: runnerLabels,
-                    isInsecure: pendingJob.isInsecure,
-                    cpu: pendingJob.cpu,
-                    memory: pendingJob.memory
+        pendingJob.reservation = uuid
+        let name = "\(ExecutorConstants.virtualMachineNamePrefix)\(pendingJob.id)-\(uuid.uuidString)"
+        createdJobIDs[name] = pendingJob.id
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.execute(pendingJob, name: name, uuid: uuid)
+        }
+        activeJobs[uuid] = ActiveJob(
+            jobId: pendingJob.id, labels: pendingJob.workflowJob.labels, task: task,
+            cpu: pendingJob.cpu, memory: pendingJob.memory, vmName: name, startedAt: Date(),
+            imageName: pendingJob.imageName, routed: pendingJob.action == .routerStart
+        )
+        return name
+    }
+
+    private func execute(_ job: ExecutorPendingJob, name: String, uuid: UUID) async {
+        let machine: VirtualMachine
+        do {
+            try Task.checkCancellation()
+            logger.info("Virtual Machine Creating", pendingJob: job, uuid: uuid)
+            machine = try await withDeadline(provisioningTimeout) { [virtualMachineProvider] in
+                try Task.checkCancellation()
+                return try await virtualMachineProvider.createVirtualMachine(
+                    imageName: job.imageName, name: name, runnerLabels: job.workflowJob.labels.sorted().joined(separator: ","),
+                    isInsecure: job.isInsecure, cpu: job.cpu, memory: job.memory
                 )
-
-                func delete(error runError: Error? = nil) async throws {
-                    do {
-                        try await virtualMachine.delete()
-                        logger.info("Virtual Machine Deleted", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid, runError: runError)
-                    } catch {
-                        logger.error("Virtual Machine Deleting Error", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid, runError: runError, deleteError: error)
-                        throw error
-                    }
-                }
-
-                try await withTaskCancellationHandler {
-                    logger.info("Virtual Machine Starting", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid)
-                    do {
-                        try await virtualMachine.start(netBridgedAdapter: pendingJob.netBridgedAdapter, isHeadless: pendingJob.isHeadless)
-                        logger.info("Virtual Machine Stopped", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid)
-                        try await delete()
-                    } catch {
-                        logger.error("Virtual Machine Stopping Error", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid, error: error)
-                        try await delete(error: error)
-                        throw error
-                    }
-                } onCancel: {
-                    Task.detached(priority: .high) {
-                        logger.info("Virtual Machine Cancelling", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid)
-                        do {
-                            try await virtualMachine.delete()
-                        } catch {
-                            logger.error("Virtual Machine Cancel Deleting Error", pendingJob: pendingJob, virtualMachine: virtualMachine, uuid: uuid, error: error)
-                            throw error
-                        }
-                        await self?.remove(uuid: uuid)
-                    }
-                }
-
-                await self?.remove(uuid: uuid)
-            } catch {
-                logger.error("Job Executor Execution Error", pendingJob: pendingJob, uuid: uuid, error: error)
-                await self?.remove(uuid: uuid)
             }
+        } catch {
+            logger.error("Virtual Machine Creation Failed", pendingJob: job, uuid: uuid, error: error)
+            if let failure = error as? VirtualMachineCleanupError, failure.name == name {
+                await finishCleanup(name: name, uuid: uuid, machine: nil)
+            } else {
+                finishRemoval(uuid: uuid, name: name)
+            }
+            return
         }
 
-        activeJobs[uuid] = .init(
-            jobId: pendingJob.id,
-            labels: pendingJob.workflowJob.labels,
-            task: task,
-            cpu: pendingJob.cpu,
-            memory: pendingJob.memory,
-            vmName: vmName,
-            startedAt: Date(),
-            imageName: pendingJob.imageName
-        )
-        return vmName
+        activeJobs[uuid]?.machine = machine
+        do {
+            try Task.checkCancellation()
+            activeJobs[uuid]?.state = .booting
+            logger.info("Virtual Machine Starting", pendingJob: job, virtualMachine: machine, uuid: uuid)
+            try await machine.start(netBridgedAdapter: job.netBridgedAdapter, isHeadless: job.isHeadless) { [weak self] event in
+                await self?.progress(event, uuid: uuid)
+            }
+        } catch {
+            if !Task.isCancelled {
+                logger.error("Virtual Machine Run Failed", pendingJob: job, virtualMachine: machine, uuid: uuid, error: error)
+            }
+        }
+        await finishCleanup(name: name, uuid: uuid, machine: machine)
+    }
+
+    private func progress(_ progress: VirtualMachineProgress, uuid: UUID) {
+        guard let vm = activeJobs[uuid], !vm.task.isCancelled, vm.assignedJobId == nil else { return }
+        switch progress {
+        case .registering:
+            activeJobs[uuid]?.state = .registering
+        case .ready:
+            activeJobs[uuid]?.state = .ready
+            if vm.idleTask == nil { scheduleRetirement(uuid: uuid, delay: idleTimeout) }
+        case .busy:
+            activeJobs[uuid]?.state = .running
+            vm.idleTask?.cancel()
+        case .activityUnknown:
+            activeJobs[uuid]?.state = .activityUnknown
+            if vm.idleTask == nil { scheduleRetirement(uuid: uuid, delay: idleTimeout) }
+        }
+    }
+
+    private func finishCleanup(name: String, uuid: UUID, machine: VirtualMachine?) async {
+        activeJobs[uuid]?.idleTask?.cancel()
+        activeJobs[uuid]?.state = .stopping
+        // Cleanup must survive cancellation of the runner. The one owner awaits this task
+        // and keeps the reservation until deletion succeeds or Tart confirms absence.
+        await Task {
+            var needsInventory = machine == nil
+            while true {
+                do {
+                    try await withDeadline(.seconds(60)) { [virtualMachineProvider, needsInventory] in
+                        if needsInventory {
+                            guard try await virtualMachineProvider.listVirtualMachines().contains(name) else { return }
+                        }
+                        if let machine {
+                            try await machine.delete()
+                        } else {
+                            try await virtualMachineProvider.deleteVirtualMachine(name: name)
+                        }
+                    }
+                    logger.info("Virtual Machine Deleted", uuid: uuid, [LogParameterKey.vmName: name])
+                    finishRemoval(uuid: uuid, name: name)
+                    return
+                } catch {
+                    activeJobs[uuid]?.state = .cleanupFailed
+                    logger.error("Virtual Machine Cleanup Failed", uuid: uuid, deleteError: error, [LogParameterKey.vmName: name])
+                    needsInventory = true
+                    try? await Task.sleep(for: cleanupRetryDelay)
+                }
+            }
+        }.value
+    }
+
+    private func finishRemoval(uuid: UUID, name: String) {
+        assignedJobs[name] = nil
+        createdJobIDs[name] = nil
+        remove(uuid: uuid)
+    }
+}
+
+/// Always join the operation, even if cancellation races a successful clone. A timeout
+/// requests cancellation without losing a VM that still needs to be deleted.
+func withDeadline<Value>(_ timeout: Duration, operation: @escaping () async throws -> Value) async throws -> Value {
+    try Task.checkCancellation()
+    let work = Task { try await operation() }
+    let timer = Task {
+        try await Task.sleep(for: timeout)
+        work.cancel()
+    }
+    defer { timer.cancel() }
+    return try await withTaskCancellationHandler {
+        try await work.value
+    } onCancel: {
+        work.cancel()
     }
 }

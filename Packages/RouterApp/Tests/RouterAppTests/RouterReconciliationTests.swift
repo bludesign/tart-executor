@@ -327,12 +327,12 @@ extension RouterReconciliationTests {
     }
 }
 
-private extension RouterReconciliationTests {
-    func executorJob(id: Int, vmName: String?) -> ExecutorJobDTO {
+extension RouterReconciliationTests {
+    func executorJob(id: Int, vmName: String?, assignedJobId: Int? = nil, vmState: String? = nil) -> ExecutorJobDTO {
         ExecutorJobDTO(
             id: id, action: .queued, state: .pending, labels: labels.sorted(), didStart: vmName != nil,
             cpu: 7, memory: 24_576, imageName: "image", vmName: vmName,
-            vmUUID: nil, queuedAt: Date(), startedAt: Date()
+            vmUUID: nil, queuedAt: Date(), startedAt: Date(), assignedJobId: assignedJobId, vmState: vmState
         )
     }
 
@@ -353,7 +353,7 @@ private extension RouterReconciliationTests {
             logger: ReconciliationLogger(),
             reconciler: reconciler,
             runnerLabels: ["tartelet"],
-            session: URLSession(configuration: configuration)
+            session: URLSession(configuration: configuration), executorApiToken: "executor-token"
         )
     }
 

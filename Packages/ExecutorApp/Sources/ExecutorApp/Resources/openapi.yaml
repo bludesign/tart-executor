@@ -52,7 +52,7 @@ paths:
       description: >-
         Set paused to true to stop new VM starts while existing machines finish.
         Set it to false to resume scheduling pending jobs. Repeated requests are safe.
-        The executor starts unpaused after a restart.
+        Startup cleanup temporarily blocks new starts even after a resume request. A restart clears manual pause.
       requestBody:
         required: true
         content:
@@ -118,7 +118,8 @@ paths:
     post:
       tags: [Jobs]
       summary: Cancel a single job by id
-      description: Cancels any running VM task for the job and drops it from the queues.
+      description: Stops a confirmed assignment or an unassigned VM when safe and drops local demand.
+        VM cleanup is asynchronous. Cancel routed jobs on the router.
       parameters:
         - $ref: "#/components/parameters/JobId"
       responses:
@@ -135,6 +136,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CancelResponse"
+        "409":
+          description: The job is tracked but its runner cannot be safely identified or confirmed idle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+  /jobs/{id}/retire:
+    post:
+      tags: [Jobs]
+      summary: Request idle retirement of one routed VM generation
+      description: The router supplies the creator job ID and the exact VM name. The executor rechecks activity after a grace period.
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vmName]
+              properties:
+                vmName: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Whether the executor accepted the retirement check.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /jobs/cancel:
     post:
       tags: [Jobs]
@@ -160,7 +194,7 @@ paths:
       summary: Cancel every active job
       responses:
         "200":
-          description: All active jobs were cancelled.
+          description: Pending demand was removed and all managed runner tasks were asked to stop.
           content:
             application/json:
               schema:
@@ -208,6 +242,34 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExecutorDispatchResponse"
+  /github/runner-events:
+    post:
+      tags: [GitHub]
+      summary: Forward a confirmed GitHub assignment or completion to its exact runner
+      description: Used by the router. An unknown runner name has no effect. Completion schedules retirement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jobId, runnerName, completed]
+              properties:
+                jobId: { type: integer, minimum: 1 }
+                runnerName: { type: string, minLength: 1 }
+                completed: { type: boolean }
+      responses:
+        "200":
+          description: The event was received.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: received }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /github/job-observations:
     post:
       tags: [GitHub]
@@ -354,8 +416,12 @@ paths:
       parameters:
         - $ref: "#/components/parameters/VmName"
       responses:
+        "202":
+          description: Standalone VM cancellation accepted. Follow cleanup through the jobs and status endpoints.
         "204":
-          description: The virtual machine was deleted.
+          description: The unmanaged virtual machine was deleted.
+        "409":
+          description: Startup cleanup is active or this allocation must be cancelled on the router.
         "401": { $ref: "#/components/responses/Unauthorized" }
         "500": { $ref: "#/components/responses/ServerError" }
   /images/pull:
@@ -460,6 +526,16 @@ components:
         paused:
           type: boolean
           description: True when new VM starts are blocked. Older executors omit this field.
+        startupComplete:
+          type: boolean
+          description: The executor finished sweeping managed VMs left by its previous process.
+        cleanupFailedVMs:
+          type: array
+          items: { type: string }
+          description: VM names awaiting cleanup after a deletion failure.
+        readyForMaintenance:
+          type: boolean
+          description: The executor is manually paused and startup and managed VM cleanup are complete.
         inProgressJobs: { type: integer }
         pendingJobs: { type: integer }
         startedPendingJobs: { type: integer }
@@ -514,6 +590,9 @@ components:
           type: integer
           description: Aggregate memory capacity available to virtual machines, in binary MB.
         loggingEndpoint: { type: [string, "null"] }
+        provisioningTimeoutSeconds: { type: integer, minimum: 1, default: 1800 }
+        startupTimeoutSeconds: { type: integer, minimum: 1, default: 300 }
+        idleTimeoutSeconds: { type: integer, minimum: 1, default: 600 }
         authEnabled:
           type: boolean
           description: Whether a bearer token is configured for this API.
@@ -535,6 +614,12 @@ components:
         imageName: { type: [string, "null"] }
         vmName: { type: [string, "null"] }
         vmUUID: { type: [string, "null"] }
+        assignedJobId:
+          type: integer
+          description: Confirmed job on this VM. The outer id remains the creator job ID.
+        vmState:
+          type: string
+          enum: [provisioning, booting, registering, ready, running, activity_unknown, stopping, cleanup_failed]
         queuedAt: { type: [string, "null"], format: date-time }
         startedAt: { type: [string, "null"], format: date-time }
     ExecutorJobsResponse:

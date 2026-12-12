@@ -25,6 +25,9 @@ extension EnvironmentYaml {
         let isInsecure: Bool?
         let insecureDomains: [String]?
         let numberOfVirtualMachines: Int?
+        let provisioningTimeoutSeconds: Int?
+        let startupTimeoutSeconds: Int?
+        let idleTimeoutSeconds: Int?
         let ssh: SSH?
         let defaultMemory: Int?
         let defaultCpu: Int?

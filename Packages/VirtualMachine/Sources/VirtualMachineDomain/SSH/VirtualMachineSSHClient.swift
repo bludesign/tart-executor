@@ -29,25 +29,30 @@ public final class VirtualMachineSSHClient<SSHClientType: SSHClient> {
     private let ipAddressReader: VirtualMachineIPAddressReader
     private let credentialsStore: VirtualMachineSSHCredentialsStore
     private let connectionHandler: VirtualMachineSSHConnectionHandler
+    let startupTimeout: Duration
 
     public init(
         logger: Logger,
         client: SSHClientType,
         ipAddressReader: VirtualMachineIPAddressReader,
         credentialsStore: VirtualMachineSSHCredentialsStore,
-        connectionHandler: VirtualMachineSSHConnectionHandler
+        connectionHandler: VirtualMachineSSHConnectionHandler,
+        startupTimeout: Duration = .seconds(300)
     ) {
         self.logger = logger
         self.client = client
         self.ipAddressReader = ipAddressReader
         self.credentialsStore = credentialsStore
         self.connectionHandler = connectionHandler
+        self.startupTimeout = startupTimeout
     }
 
-    func connect(
-        to virtualMachine: VirtualMachine,
-        shouldUseArpResolver: Bool
-    ) async throws -> SSHClientType.SSHConnectionType {
+    func prepareRunner(
+        on virtualMachine: VirtualMachine,
+        shouldUseArpResolver: Bool,
+        deadline: ContinuousClock.Instant,
+        onProgress: @escaping @Sendable (VirtualMachineProgress) async -> Void
+    ) async throws {
         let ipAddress = try await getIPAddress(of: virtualMachine, shouldUseArpResolver: shouldUseArpResolver)
         logger.info("Got IP address of virtual machine named \(virtualMachine.name): \(ipAddress)")
         let connection = try await connectToVirtualMachine(
@@ -55,9 +60,61 @@ public final class VirtualMachineSSHClient<SSHClientType: SSHClient> {
             on: ipAddress,
             maximumAttempts: 3
         )
-        logger.info("Did connect to virtual machine named \(virtualMachine.name): \(ipAddress)")
-        try await connectionHandler.didConnect(to: virtualMachine, through: connection)
-        return connection
+        do {
+            try Task.checkCancellation()
+            await onProgress(.registering)
+            try await connectionHandler.didConnect(to: virtualMachine, through: connection)
+            try Task.checkCancellation()
+        } catch {
+            await close(connection)
+            throw error
+        }
+
+        await onProgress(.ready)
+        if Task.isCancelled {
+            await close(connection)
+            throw CancellationError()
+        }
+        guard ContinuousClock.now < deadline else {
+            await close(connection)
+            throw RunnerStartupError.timedOut(virtualMachine.name)
+        }
+        // Once the runner has registered, a failed observer must never terminate a build.
+        do {
+            if try await connectionHandler.waitForJobStart(through: connection) {
+                await onProgress(.busy)
+            }
+        } catch {
+            if !Task.isCancelled {
+                logger.error("Lost runner activity monitor for \(virtualMachine.name): \(error.localizedDescription)")
+                await onProgress(.activityUnknown)
+            }
+        }
+        await close(connection)
+    }
+
+    func confirmIdle(on virtualMachine: VirtualMachine, shouldUseArpResolver: Bool) async -> Bool {
+        do {
+            // A single fresh read and connection. Do not run the post-boot handlers again.
+            let address = try await virtualMachine.getIPAddress(shouldUseArpResolver: shouldUseArpResolver)
+            guard !address.isEmpty else { return false }
+            try Task.checkCancellation()
+            let connection = try await connectToVirtualMachine(named: virtualMachine.name, on: address)
+            let idle = try? await connectionHandler.confirmIdle(of: virtualMachine, through: connection)
+            await close(connection)
+            return idle == true && !Task.isCancelled
+        } catch {
+            return false
+        }
+    }
+
+    private func close(_ connection: SSHClientType.SSHConnectionType) async {
+        do {
+            // Teardown must still run when the VM stops or startup times out.
+            try await Task { try await connection.close() }.value
+        } catch {
+            logger.error("Failed closing SSH connection: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -87,6 +144,7 @@ private extension VirtualMachineSSHClient {
             try Task.checkCancellation()
             return try await connectToVirtualMachine(named: virtualMachineName, on: host)
         } catch {
+            try Task.checkCancellation()
             logger.error(
                 "Attempt \(attempt) out of \(maximumAttempts) to establish an SSH connection"
                 + " to the virtual machine named \(virtualMachineName) failed."

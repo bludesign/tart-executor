@@ -44,7 +44,10 @@ extension ExecutorServer {
                 diskTotalBytes: disk?.totalBytes,
                 diskFreeBytes: disk?.freeBytes,
                 diskUsedBytes: disk?.usedBytes,
-                paused: jobStatus.paused
+                paused: jobStatus.paused,
+                startupComplete: jobStatus.startupComplete,
+                cleanupFailedVMs: jobStatus.cleanupFailedVMs,
+                readyForMaintenance: jobStatus.readyForMaintenance
             )
             return .json(response, encoder: apiEncoder)
         }
@@ -73,7 +76,10 @@ extension ExecutorServer {
                 cpuLimit: settings.cpuLimit,
                 totalMemory: settings.totalMemory,
                 loggingEndpoint: settings.loggingEndpoint,
-                authEnabled: settings.apiToken?.isEmpty == false
+                authEnabled: settings.apiToken?.isEmpty == false,
+                provisioningTimeoutSeconds: settings.provisioningTimeoutSeconds,
+                startupTimeoutSeconds: settings.startupTimeoutSeconds,
+                idleTimeoutSeconds: settings.idleTimeoutSeconds
             )
             return .json(response, encoder: apiEncoder)
         }
@@ -112,8 +118,23 @@ extension ExecutorServer {
                 return .jsonError("Invalid job id", statusCode: .badRequest)
             }
             let cancelled = await jobHandler.cancel(jobId: id)
+            if !cancelled, await jobHandler.job(id: id) != nil {
+                return .jsonError("Cannot safely identify an idle or assigned runner for this job", statusCode: .conflict)
+            }
             let response = CancelResponse(cancelled: cancelled, cancelledCount: cancelled ? 1 : 0)
             return .json(response, statusCode: cancelled ? .ok : .notFound, encoder: apiEncoder)
+        }
+
+        await server.appendRoute("POST /api/v1/jobs/:id/retire") { [weak self] request in
+            guard let self else { return .init(statusCode: .badGateway) }
+            if let denied = authorizationFailure(for: request) { return denied }
+            guard let id = request.routeParameters["id", of: Int.self], id > 0,
+                  let body = try? await apiDecoder.decode(RetireRunnerRequest.self, from: request.bodyData),
+                  !body.vmName.isEmpty else {
+                return .jsonError("Invalid retirement request", statusCode: .badRequest)
+            }
+            let accepted = await jobHandler.retire(jobId: id, name: body.vmName)
+            return .json(["accepted": accepted], encoder: apiEncoder)
         }
 
         await server.appendRoute("POST /api/v1/jobs/cancel") { [weak self] request in
@@ -144,6 +165,11 @@ extension ExecutorServer {
         }
 
         // MARK: GitHub
+
+        await server.appendRoute("POST /api/v1/github/runner-events") { [weak self] request in
+            guard let self else { return .init(statusCode: .badGateway) }
+            return await runnerEventResponse(for: request)
+        }
 
         await server.appendRoute("GET /api/v1/github/jobs/:id") { [weak self] request in
             guard let self else { return .init(statusCode: .badGateway) }
@@ -217,7 +243,9 @@ extension ExecutorServer {
             guard let item = items.first(where: { $0.name == name }) else {
                 return .jsonError("Virtual machine not found", statusCode: .notFound)
             }
-            let ipAddress = try? await virtualMachineProvider.ipAddress(ofVirtualMachineNamed: name)
+            let ipAddress = try? await virtualMachineProvider.ipAddress(
+                ofVirtualMachineNamed: name, shouldUseArpResolver: settings.netBridgedAdapter != nil
+            )
             let detail = (try? await virtualMachineProvider.virtualMachineDetails(name: name)) ?? item
             return .json(await virtualMachineDTO(from: detail, ipAddress: ipAddress), encoder: apiEncoder)
         }
@@ -227,6 +255,14 @@ extension ExecutorServer {
             if let denied = authorizationFailure(for: request) { return denied }
             guard let name = request.routeParameters["name"] else {
                 return .jsonError("Invalid virtual machine name", statusCode: .badRequest)
+            }
+            switch await jobHandler.requestDeletion(name: name) {
+            case .conflict:
+                return .jsonError("Wait for startup cleanup or cancel routed work on its router", statusCode: .conflict)
+            case .accepted:
+                return .init(statusCode: .accepted)
+            case .unmanaged:
+                break
             }
             do {
                 try await virtualMachineProvider.deleteVirtualMachine(name: name)
@@ -273,7 +309,7 @@ extension ExecutorServer {
         do {
             let state = try await apiDecoder.decode(ExecutorPauseState.self, from: request.bodyData)
             await jobHandler.setPaused(state.paused)
-            return .json(state, encoder: apiEncoder)
+            return .json(ExecutorPauseState(paused: await jobHandler.paused), encoder: apiEncoder)
         } catch {
             return .jsonError("Expected a boolean paused field", statusCode: .badRequest)
         }
@@ -293,22 +329,13 @@ extension ExecutorServer {
     /// carrying through the state/size/source detail from `tart list --format json`.
     func virtualMachineDTO(from item: VirtualMachineListItem, ipAddress: String?) async -> VirtualMachineDTO {
         let prefix = ExecutorConstants.virtualMachineNamePrefix
-        let jobId: Int?
-        let managedByExecutor: Bool
-        if item.name.hasPrefix(prefix) {
-            let remainder = item.name.dropFirst(prefix.count)
-            jobId = Int(remainder.prefix { $0 != "-" })
-            managedByExecutor = true
-        } else {
-            jobId = nil
-            managedByExecutor = false
-        }
+        let jobId = VirtualMachineIdentity.jobID(name: item.name, prefix: prefix)
         let attribution = await jobHandler.attribution(for: item.name)
         return VirtualMachineDTO(
             name: item.name,
             ipAddress: ipAddress,
             jobId: jobId,
-            managedByExecutor: managedByExecutor,
+            managedByExecutor: jobId != nil,
             state: item.state,
             running: item.running,
             sizeGB: item.sizeGB,

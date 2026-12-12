@@ -49,6 +49,10 @@ tart:
     - 10.0.1.100
   # Max VMs to run at a time. This will not work higher then 2 because of Apple's EULA and Virtualization.Framework limit (required)
   numberOfVirtualMachines: 2
+  # Optional positive timeouts in seconds. These are the defaults.
+  provisioningTimeoutSeconds: 1800  # Pull, clone and configure
+  startupTimeoutSeconds: 300        # Boot through runner registration
+  idleTimeoutSeconds: 600           # Wait for work after registration
   # SSH username and password for Tart's images this is admin for username and password
   ssh:
     username: admin
@@ -170,6 +174,9 @@ do not block dispatch. For example, a 10-CPU / 28672-MB executor can use router 
 `cpuLimit: 10` and `memoryLimit: 28672`: a 7-CPU / 24576-MB job can share the host with a
 2-CPU / 4096-MB job, while another 7-CPU / 24576-MB job waits for resources.
 
+Each resource label (`cpu:`, `memory:`, `minCpu:`, `minMemory:`) accepts one positive
+whole number. Conflicting or malformed overrides are rejected, including on forced dispatch.
+
 ### Github App
 
 `tart-executor` will automatically register the virtual machine as a runner on a GitHub organization or on a specified repository. In order to do this it must be configured with the relevant credentials. Follow the steps below to add the credentials to `tart-executor`. You can reuse the credentials from the GitHub App on all host machines running `tart-executor`.
@@ -190,15 +197,17 @@ If you are adding this to an App that already exists, GitHub treats it as a perm
 
 ### Recovering a job that is stuck without a runner
 
-The router automatically repairs missed webhooks, with reconciliation enabled by default. Upgrade both `tart-router` and the executors: the router uses an executor's GitHub App credentials through its management API, so GitHub credentials stay on the executors. Keep `github.scan.enabled: true` on a reachable executor and approve the App's `Actions: read` permission. If executor management APIs require a bearer token, set the shared token in the router's `reconciliation.executorApiToken`; this secret is not returned by settings or status APIs.
+The router automatically repairs missed webhooks, with reconciliation enabled by default. Upgrade both `tart-router` and the executors: the router uses an executor's GitHub App credentials through its management API, so GitHub credentials stay on the executors. Keep `github.scan.enabled: true` on a reachable executor and approve the App's `Actions: read` permission. If executor management APIs require a bearer token, set the shared token in the router's `reconciliation.executorApiToken`. Inventory, lifecycle updates and cancellation use this token even when automatic GitHub reconciliation is disabled.
 
-Each pass requests a fresh queued-job scan, checks an unknown job's exact GitHub status, and queues it through the normal resource and duplicate guards. It also checks tracked jobs with known repositories and removes records GitHub explicitly reports as completed. A missing job in a scan, failed authentication, or a failed lookup never counts as completion. Reconciled completion removes tracking without cancelling VMs, because a matching runner may have picked up another job. Recently completed IDs are remembered so delayed webhooks cannot recreate them.
+Each pass requests a fresh queued-job scan, checks an unknown job's exact GitHub status, and queues it through the normal resource and duplicate guards. It also checks tracked jobs with known repositories and removes records GitHub explicitly reports as completed. A missing job in a scan, failed authentication, or a failed lookup never counts as completion. Confirmed completion retires the exact assigned runner after a grace period. A separate VM created for the same job is only retired if it is still unassigned and safe to stop. Recently completed IDs are remembered so delayed webhooks cannot recreate them.
 
 Before provisioning a recovered job, the router checks every executor's job inventory. Jobs already owned by an executor are left there, including queued jobs waiting to retry VM startup. If any executor's inventory is unavailable, new recovery provisioning waits until ownership can be checked; exact status checks for tracked jobs can still run. This prevents a router restart from creating a duplicate runner on another host.
 
 Discovery remains bounded by `github.scan` repository, run, time, and rate-limit limits. If the recent-run page is full, the scanner also checks separate queued and in-progress run pages so newer completed runs cannot hide an older stuck job. Each extra page still uses `runsPerRepository`, and only the first 100 jobs of a run are inspected; other run states outside the recent page can also be missed. Read `warnings`, `truncated`, and `scannedAt` when diagnosing a scan. Even `refresh=true` may return an older snapshot after a failed refresh; automatic recovery rejects stale results.
 
-For jobs queued directly on an executor, a VM that fails or exits before the job starts is retried after 30 seconds. Completion or cancellation stops that retry, and replacement VMs still observe capacity limits.
+If a router delivery times out or an old allocation is still being deleted, the router holds the job. Manual dispatch reports `reason: uncertain`. Check `uncertainHost` on the router job for the last attempted executor. The router checks all executor inventories and waits at least 15 seconds before retrying a missing allocation. When GitHub reconciliation and repository details are available, it also verifies that GitHub still reports the job as queued. Avoid forcing a replacement while delivery is unresolved.
+
+For jobs queued directly on an executor, a VM that fails or exits before the job starts is retried after 30 seconds. With GitHub scanning configured and the repository known, a fresh job lookup must confirm the job is still queued. A failed or mismatched lookup defers the retry. Without that configuration, retries rely on webhooks and local tracking. Completion or cancellation stops retries. A pause delays them until capacity becomes available after resume. Standalone executors also rotate through up to four running jobs per pass to recover missed lifecycle events using exact GitHub lookups.
 
 The management API also supports manual recovery without GitHub credentials of your own:
 
@@ -224,7 +233,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 
 Send it to the router instead (`http://127.0.0.1:3251/api/v1/jobs/dispatch`) to have it placed on whichever executor has capacity, optionally pinning one with `"host": "server-1"`. Include `"repository": "bludesign/tart"` so the router can check its exact status later. Webhooks and automatic discovery supply this repository metadata automatically; older manual dispatches without it can only acquire it if a later scan finds the job.
 
-Pass the complete label set, including `cpu:`/`memory:` labels, unchanged. These become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards. A pause or an existing VM for that job ID still blocks dispatch. On the router, `force` clears attribution and queues the job again. Executor capacity guards still apply, and duplicate protection is per host.
+Pass the complete label set, including `cpu:`/`memory:` labels, unchanged. These become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards. A pause or an existing VM for that job ID still blocks dispatch. On the router, `force` can clear existing placement and queue the job again. Use it only after checking that no executor owns the job. Unconfirmed or in-flight delivery and pending cancellation still block replacement.
 
 ### Checking webhook ingress
 
@@ -242,7 +251,31 @@ You can use a brew service to run the executor and router in the background and 
 
 ### MacOS Local Network Access
 
-The first time you run `tart-executor` on a host machine, macOS shows a popup asking you to allow local network access (and, when a job attaches a disk, removable-volume access). Grant it once: you will probably need to cancel the in-flight job and check GitHub settings to make sure there are no leftover runners, then restart `tart-executor` and rerun the job. On startup `tart-executor` automatically removes leftover temporary VMs (named `tart-executor-*`) from a previous run.
+The first time you run `tart-executor` on a host machine, macOS shows a popup asking you to allow local network access (and, when a job attaches a disk, removable-volume access). Grant access once. If the current job stalls, cancel it, check GitHub settings for leftover runners, restart `tart-executor` and rerun the job.
+
+### VM ownership, startup and cleanup
+
+Drain and stop the old executor before upgrading. Upgrade the router and executors together.
+Only one executor can own a Tart store, even across different ports. The executor uses
+`tart.homeFolder` first, then the service's `TART_HOME`, then `~/.tart`. It uses the same
+directory for the store lock, Tart commands and disk metrics.
+
+Reserve names of the form `tart-executor-<positive job ID>-<UUID>` for temporary VMs.
+After locking the store and binding the HTTP listener, the executor removes leftovers matching
+that complete pattern. A name such as `tart-executor-base` is left alone. Startup inventory or
+deletion failures keep admission paused and trigger another attempt every 30 seconds.
+The management API stays available. Check `startupComplete` on `GET /api/v1/status`.
+
+The executor limits provisioning and startup separately. Registration must succeed before the
+guest starts listening. A job-start hook marks the runner busy before invoking the image's
+`~/.tartelet/pre-run.sh` hook. The executor checks idle runners through a fresh SSH connection
+and verifies the VM identity and worker activity. If activity is uncertain, it keeps the VM
+and checks again. The idle timeout does not cap the duration of a running job.
+
+A failed deletion keeps the VM slot and its CPU and memory reservation until deletion succeeds
+or Tart confirms the VM is gone. Check `cleanupFailedVMs` and the job's `vmState` during
+retries. The `/metrics` endpoint exposes `tart_executor_cleanup_failed` and
+`tart_executor_ready_for_maintenance`.
 
 Release binaries are signed with a stable Developer ID (`com.BluDesign.TartExecutor` / `com.BluDesign.TartRouter`, team `B88BRQ88KH`) and notarized by Apple, so this grant is tied to a code-signing identity that stays constant across releases. You only need to allow local network / removable storage access **once** — the permission now persists through `brew upgrade` instead of being requested again on every update.
 
@@ -273,15 +306,31 @@ Each service serves its own OpenAPI 3.1 spec and a browsable Redoc page:
 | GET | `/api/v1/jobs/{id}` | Job detail |
 | POST | `/api/v1/jobs/{id}/cancel` | Cancel one job by id |
 | POST | `/api/v1/jobs/cancel` | Cancel by labels (body `{"labels":["..."]}`) |
-| POST | `/api/v1/jobs/cancel-all` | Cancel all active jobs |
+| POST | `/api/v1/jobs/cancel-all` | Clear pending demand and stop all managed runner tasks |
+| POST | `/api/v1/jobs/{id}/retire` | Router request to check a specific allocation for idle retirement (body `{"vmName":"..."}`) |
+| POST | `/api/v1/github/runner-events` | Router updates for confirmed assignments and completions |
 | POST | `/api/v1/jobs/dispatch` | Start a VM for a job (body `{"id":123,"labels":["..."],"force":false}`) |
 | POST | `/api/v1/github/job-observations` | Observe runner assignments without changing lifecycle |
 | GET | `/api/v1/github/queued-jobs` | GitHub Actions jobs waiting for a runner (`?matching=all`, `?refresh=true`) |
 | GET | `/api/v1/github/jobs/{id}` | Exact GitHub job status; requires `?repository=owner/repo`, including for completed jobs |
 | GET | `/api/v1/vms` | List local Tart VMs / images |
 | GET | `/api/v1/vms/{name}` | VM detail including IP |
-| DELETE | `/api/v1/vms/{name}` | Delete a VM |
+| DELETE | `/api/v1/vms/{name}` | Delete an unmanaged VM (204) or start standalone cancellation and cleanup (202). Routed VMs and startup cleanup return 409. |
 | POST | `/api/v1/images/pull` | Pull an image (body `{"name":"...","isInsecure":false}`) |
+
+### Cancelling jobs
+
+Send cancellation to the service that received the job. Use `POST /api/v1/jobs/{id}/cancel`
+to stop a specific job. The executor uses the actual runner assignment, even if a different
+job triggered VM creation. An unidentified busy runner is protected. An executor can return
+409 if it cannot verify the assignment or idle state. A router 502 means cancellation could
+not be confirmed. The job shows `cancellationRequested: true` and dispatch for that ID stays suspended. Restore connectivity or check
+assignment, then retry the request.
+
+Only use `POST /api/v1/jobs/cancel` when you intend to cancel **every** job matching the
+exact label set. The router removes matching queued jobs and forwards the request to all
+executors. A 502 means some executors could not confirm cancellation. These APIs control
+local runner demand. Cancel the workflow in GitHub as well if it should no longer run.
 
 ### Pausing an executor
 
@@ -292,11 +341,13 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   -d '{"paused":true}' http://127.0.0.1:3250/api/v1/pause
 ```
 
-The response reports the applied state. Repeating the same request is safe. A pause lasts
-until you resume the executor or restart its process. VMs already starting or running can
+The response reports the effective state, which stays paused throughout startup cleanup.
+Repeating the same request is safe. A manual pause lasts until you resume the executor
+or restart its process. VMs already starting or running can
 finish, so an existing runner can still receive a matching GitHub job. Wait for
-`activeVirtualMachines` to reach zero before taking a host offline. During a pause, you can
-still inspect or cancel jobs. Direct webhooks queue work for resume, and direct dispatch
+`readyForMaintenance: true` from `GET /api/v1/status` before taking a host offline.
+This requires a manual pause, a successful startup sweep and zero remaining managed allocations.
+During a pause, you can still inspect or cancel jobs. Direct webhooks queue work for resume, and direct dispatch
 returns HTTP 409 with reason `paused` even when forced.
 
 Upgrade both the executors and router so the router can read `paused` from `/status` and report
@@ -308,7 +359,7 @@ omit `paused` and remain eligible for work.
 ### Fleet inventory and GitHub attribution
 
 `GET /api/v1/vms` lists **all local Tart VMs** visible to the executor, including manually created
-machines. It uses the executor service user's Tart store (`TART_HOME`, or that user's `~/.tart`).
+machines. It uses the executor service user's configured Tart store.
 VMs started under another user or a different Tart home require an executor configured for that
 store. The list includes running, stopped, suspended, and unknown-state entries. Older Tart builds
 can return names without state; unknown is not evidence that a machine is stopped. Executor status
@@ -317,6 +368,10 @@ CPU, memory, VM limits, and `activeVirtualMachines` describe executor allocation
 `GET /api/v1/vms/{name}` additionally reads optional configured CPU, memory (MiB), and OS with
 `tart get --format json`, plus IP when available. These on-demand reads do not run during fleet
 inventory polling. Unsupported configuration fields remain absent.
+
+In `GET /api/v1/jobs`, the VM stays under its creator job ID. The optional `assignedJobId`
+records the job that GitHub actually assigned. The `vmState` field reports provisioning,
+boot, registration, activity and cleanup progress.
 
 Jobs expose optional `github` display metadata, including names, repository, workflow, branch,
 commit, timestamps, and GitHub job/run links. VM responses expose `createdForJob` separately from
@@ -367,9 +422,9 @@ curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:3250/api/v1/job
 For jobs that you want `tart-executor` to handle set the labels on a job as the label you have set in the config for example `tartelet` and then the image that you would like to use for example `ghcr.io/cirruslabs/macos-sequoia-xcode:latest` so in the action config you would have: `runs-on: [tartelet, "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"]` when a new job runs `tart-executor` will get a callback and check if the labels in the job. If the labels contains the label set in config it handles creating a VM for that job. The lifecycle of a GitHub Actions runner managed by `tart-executor` is as follows:
 
 1. `tart-executor` uses Tart to pull a virtual machine which will update the image if needed.
-1. `tart-executor` uses Tart to clone a virtual machin to a temporary image.
+1. `tart-executor` clones the image to a temporary VM and applies its resource settings.
 2. The virtual machine is booted.
-3. After the machine is booted, a setup script is being run. The script downloads the newest version of [GitHub's runner application](https://docs.github.com/en/actions/hosting-your-own-runners/adding-self-hosted-runners) and registers the runner on the GitHub organization.
+3. The guest setup script uses a preinstalled runner, extracts a cached archive or downloads [GitHub's runner application](https://docs.github.com/en/actions/hosting-your-own-runners/adding-self-hosted-runners). It registers an ephemeral runner with the configured organization or repository.
 4. The runner listens for a job and executes it.
 5. After executing the job, the runner automatically removes itself from the GitHub organization.
 6. The virtual machine is shutdown.

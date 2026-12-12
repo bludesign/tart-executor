@@ -53,7 +53,8 @@ public final class ExecutorComposer {
                     credentialsStore: environment,
                     configuration: environment
                 )
-            ])
+            ]),
+            startupTimeout: .seconds(environment.startupTimeoutSeconds)
         )
 
         let queuedJobsProvider: GitHubQueuedJobsProviding? = environment.gitHubScan.isEnabled

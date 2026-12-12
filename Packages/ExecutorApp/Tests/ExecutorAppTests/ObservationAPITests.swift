@@ -52,6 +52,33 @@ final class ObservationAPITests: XCTestCase {
         XCTAssertTrue(jobs.isEmpty)
     }
 
+    func testRunnerEventsRequireAuthenticationAndValidIdentity() async throws {
+        let server = makeServer()
+        let path = "/api/v1/github/runner-events"
+        let denied = await server.runnerEventResponse(for: request(path: path, body: Data()))
+        XCTAssertEqual(denied.statusCode, .unauthorized)
+        for event in [RunnerEvent(jobId: 0, runnerName: "vm", completed: true), RunnerEvent(jobId: 1, runnerName: "", completed: false)] {
+            let body = try JSONEncoder.api.encode(event)
+            let response = await server.runnerEventResponse(for: request(path: path, body: body, token: "test-token"))
+            XCTAssertEqual(response.statusCode, .badRequest)
+        }
+        let body = try JSONEncoder.api.encode(RunnerEvent(jobId: 1, runnerName: "absent", completed: false))
+        let response = await server.runnerEventResponse(for: request(path: path, body: body, token: "test-token"))
+        XCTAssertEqual(response.statusCode, .ok)
+        let jobs = await server.jobHandler.jobsSnapshot()
+        XCTAssertTrue(jobs.isEmpty)
+    }
+
+    func testForceCannotOverrideInvalidResources() async throws {
+        let server = makeServer()
+        let dispatch = ExecutorDispatchRequest(id: 42, labels: ["runner", "image", "memory:-1"], force: true)
+        let body = try JSONEncoder.api.encode(dispatch)
+        let result = await server.dispatchResponse(for: request(path: "/api/v1/jobs/dispatch", body: body, token: "test-token"))
+        XCTAssertEqual(result.statusCode, .unprocessableContent)
+        let jobs = await server.jobHandler.jobsSnapshot()
+        XCTAssertTrue(jobs.isEmpty)
+    }
+
     func testAuthenticationPrecedesObservationProcessing() async throws {
         let server = makeServer()
         let response = await server.jobObservationsResponse(for: request(body: Data("bad JSON".utf8)))

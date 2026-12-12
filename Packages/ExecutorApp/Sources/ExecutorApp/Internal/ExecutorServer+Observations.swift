@@ -4,6 +4,16 @@ import GitHubDomain
 import TartCommon
 
 extension ExecutorServer {
+    func runnerEventResponse(for request: HTTPRequest) async -> HTTPResponse {
+        if let denied = authorizationFailure(for: request) { return denied }
+        guard let event = try? await apiDecoder.decode(RunnerEvent.self, from: request.bodyData),
+              event.jobId > 0, !event.runnerName.isEmpty else {
+            return .jsonError("Invalid runner event", statusCode: .badRequest)
+        }
+        await jobHandler.recordRunnerEvent(event)
+        return .json(["status": "received"], encoder: apiEncoder)
+    }
+
     func jobObservationsResponse(for request: HTTPRequest) async -> HTTPResponse {
         if let denied = authorizationFailure(for: request) { return denied }
         do {

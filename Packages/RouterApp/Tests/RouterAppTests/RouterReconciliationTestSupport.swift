@@ -82,6 +82,7 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
         let hostname: String
         let path: String
         let body: Data
+        let authorization: String?
     }
 
     private static let lock = NSLock()
@@ -91,6 +92,7 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
     private static var cpuUsed = 0
     private static var memoryUsed = 0
     private static var hostStatuses = [String: TartHostStatus]()
+    private static var replies = [String: Int]()
 
     static var requests: [CapturedRequest] { lock.withLock { capturedRequests } }
 
@@ -102,12 +104,18 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
             cpuUsed = 0
             memoryUsed = 0
             hostStatuses = [:]
+            replies = [:]
         }
     }
 
     static func setSendGate(_ gate: ReconciliationGate) { lock.withLock { sendGate = gate } }
     static func setStatus(_ status: TartHostStatus, hostname: String) {
         lock.withLock { hostStatuses[hostname] = status }
+    }
+
+    /// Use zero for a connection loss after the executor accepted the request.
+    static func setReply(_ status: Int, hostname: String, path: String = "/router") {
+        lock.withLock { replies[hostname + path] = status }
     }
 
     override static func canInit(with _: URLRequest) -> Bool { true }
@@ -117,8 +125,12 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
         let body = request.httpBody ?? readBodyStream()
         let gate = Self.lock.withLock { () -> ReconciliationGate? in
             let hostname = request.url?.host ?? ""
-            Self.capturedRequests.append(.init(hostname: hostname, path: request.url?.path ?? "", body: body))
+            Self.capturedRequests.append(.init(
+                hostname: hostname, path: request.url?.path ?? "", body: body,
+                authorization: request.value(forHTTPHeaderField: "Authorization")
+            ))
             guard request.url?.path == "/router" else { return nil }
+            if let code = Self.replies[hostname + "/router"], code >= 400 { return nil }
             if let payload = try? JSONDecoder().decode(WebhookResponse.self, from: body) {
                 let job = WorkflowJob(id: payload.workflow_job.id, action: .queued, labels: payload.workflow_job.labels)
                 if var status = Self.hostStatuses[hostname] {
@@ -160,6 +172,11 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     private func respond() {
         guard let url = request.url else { return }
+        let code = Self.lock.withLock { Self.replies[(url.host ?? "") + url.path] ?? 200 }
+        if code == 0 {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
         let data: Data
         if url.path == "/status" {
             let status = Self.lock.withLock {
@@ -175,11 +192,13 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
                 client?.urlProtocol(self, didFailWithError: error)
                 return
             }
+        } else if url.path.hasSuffix("/cancel") {
+            data = Data(#"{"cancelled":true}"#.utf8)
         } else {
             data = Data()
         }
         let response = HTTPURLResponse(
-            url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+            url: url, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)

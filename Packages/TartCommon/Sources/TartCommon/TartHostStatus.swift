@@ -1,6 +1,6 @@
 import Foundation
 
-public struct TartHostStatus: Codable {
+public struct TartHostStatus: Codable, Sendable {
     public let inProgressJobs: Int
     public let pendingJobs: Int
     public let startedPendingJobs: Int

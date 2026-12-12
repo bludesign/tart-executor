@@ -35,7 +35,10 @@ final class TartVirtualMachineProviderTests: XCTestCase {
             )
             XCTFail("Expected configuration failure")
         } catch {
-            XCTAssertEqual(error as? ConfigurationFailure, .memory)
+            let cleanup = error as? VirtualMachineCleanupError
+            XCTAssertEqual(cleanup?.cause as? ConfigurationFailure, .memory)
+            XCTAssertEqual(cleanup?.cleanupError as? ConfigurationFailure, .cleanup)
+            XCTAssertEqual(cleanup?.name, virtualMachine.name)
         }
 
         XCTAssertEqual(virtualMachine.operations, ["cpu", "memory", "delete"])
@@ -118,4 +121,21 @@ private struct UnusedSSHClient: SSHClient {
 private struct UnusedSSHConnection: SSHConnection {
     func executeCommand(_: String) async throws {}
     func close() async throws {}
+}
+
+private final class UnusedCredentials: VirtualMachineSSHCredentialsStore {
+    var username: String? { nil }
+    var password: String? { nil }
+}
+
+func makeStoreTestProvider(tart: Tart) -> any VirtualMachineProvider {
+    let logger = ConfigurationLogger()
+    let ssh = VirtualMachineSSHClient(
+        logger: logger,
+        client: UnusedSSHClient(),
+        ipAddressReader: RetryingVirtualMachineIPAddressReader(),
+        credentialsStore: UnusedCredentials(),
+        connectionHandler: CompositeVirtualMachineSSHConnectionHandler([])
+    )
+    return TartVirtualMachineProvider(logger: logger, tart: tart, sshClient: ssh)
 }

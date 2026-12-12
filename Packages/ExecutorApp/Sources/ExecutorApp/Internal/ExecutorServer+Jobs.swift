@@ -7,7 +7,7 @@ extension ExecutorServer {
     /// Validates a workflow job's labels and hands it to the job handler. Shared by the webhook
     /// routes (`POST /` and `POST /router`) so the management API can never take a different
     /// path to a virtual machine than GitHub does.
-    func handleWorkflowJob(_ workflowJob: WorkflowJob) async -> Bool {
+    func handleWorkflowJob(_ workflowJob: WorkflowJob, runnerName: String? = nil) async -> HTTPStatusCode {
         let pendingJob: ExecutorPendingJob
         do {
             pendingJob = try planner.makePendingJob(
@@ -17,7 +17,7 @@ extension ExecutorServer {
             )
         } catch {
             logPlanFailure(error, workflowJob: workflowJob)
-            return false
+            return workflowJob.action == .routerStart ? .conflict : .badGateway
         }
 
         logger.info("Executor Handle Workflow Job Received", parameters: [
@@ -29,7 +29,17 @@ extension ExecutorServer {
             LogParameterKey.memory: pendingJob.memory.map { "\($0)" } ?? "default"
         ])
 
-        return await jobHandler.handle(pendingJob: pendingJob)
+        if workflowJob.action == .routerStart {
+            switch await jobHandler.routerAdmission(pendingJob) {
+            case .accepted:
+                return .ok
+            case .cleaningUp:
+                return .locked
+            case .rejected:
+                return .conflict
+            }
+        }
+        return await jobHandler.handle(pendingJob: pendingJob, runnerName: runnerName) ? .ok : .badGateway
     }
 
     /// Handles `POST /api/v1/jobs/dispatch`: starts a machine for a job the executor never heard
@@ -135,7 +145,7 @@ extension ExecutorServer {
                     hostname: settings.hostname,
                     forced: force,
                     reason: .alreadyTracked,
-                    message: "The job is already tracked as \(state.rawValue). Pass force to start a machine anyway."
+                    message: state.map { "The job is already tracked as \($0.rawValue)." } ?? "The job already completed or was cancelled."
                 ),
                 statusCode: .conflict,
                 encoder: apiEncoder
