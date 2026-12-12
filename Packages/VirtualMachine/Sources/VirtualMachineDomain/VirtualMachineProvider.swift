@@ -1,6 +1,6 @@
 import Foundation
 
-public protocol VirtualMachineProvider: AnyObject {
+public protocol VirtualMachineProvider: AnyObject, Sendable {
     /// Refuse to share a local store with another executor. The provider holds the lease
     /// throughout its lifetime, including asynchronous provisioning and cleanup.
     func acquireStoreOwnership() throws

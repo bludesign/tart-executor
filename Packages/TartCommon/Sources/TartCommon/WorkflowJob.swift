@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WorkflowJob: Codable, Identifiable, Hashable {
+public struct WorkflowJob: Codable, Identifiable, Hashable, Sendable {
     public let id: Int
     public let action: WorkflowAction
     public let labels: Set<String>

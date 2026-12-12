@@ -16,7 +16,7 @@ public protocol ExecutorEnvironment: VirtualMachineSSHCredentialsStore,
                                      GitHubActionsRunnerConfiguration,
                                      ExecutorServerSettings { }
 
-public final class ExecutorComposer {
+public final class ExecutorComposer: Sendable {
     private let environment: ExecutorEnvironment
     private let executorServer: ExecutorServer
 

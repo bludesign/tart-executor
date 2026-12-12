@@ -45,6 +45,5 @@ let package = Package(
             .product(name: "LoggingDomain", package: "Logging"),
             .product(name: "VirtualMachineDomain", package: "VirtualMachine")
         ])
-    ],
-    swiftLanguageModes: [.v5]
+    ]
 )

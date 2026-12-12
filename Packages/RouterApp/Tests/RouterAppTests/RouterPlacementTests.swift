@@ -155,7 +155,7 @@ extension RouterReconciliationTests {
         let gate = ReconciliationGate(arrival: lookup)
         await source.setLookupGate(gate)
         let sent = expectation(description: "Unrelated job dispatched")
-        let unrelated = Task {
+        let unrelated = Task { [smallJobLabels] in
             let result = await handler.dispatch(id: 2, labels: smallJobLabels, pinnedHostname: nil, force: false)
             if case .sent = result { sent.fulfill() }
         }

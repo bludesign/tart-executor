@@ -8,6 +8,10 @@ import XCTest
 
 enum LifecycleFailure: Error { case timedOut, creation, deletion }
 
+extension ExecutorJobHandler {
+    var pendingRetryCount: Int { pendingJobRetries.count }
+}
+
 final class LifecycleLogger: Logger {
     func info(_: String, parameters _: [String: String]?) {}
     func error(_: String, parameters _: [String: String]?) {}

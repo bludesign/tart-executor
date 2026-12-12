@@ -110,6 +110,7 @@ extension ExecutorServer {
             return .json(response, statusCode: .unprocessableContent, encoder: apiEncoder)
         }
 
+        let plan = pendingJob.plan
         let outcome = await jobHandler.dispatch(pendingJob: pendingJob, force: force)
         switch outcome {
         case let .started(vmName):
@@ -118,9 +119,9 @@ extension ExecutorServer {
                 jobId: workflowJob.id,
                 hostname: settings.hostname,
                 vmName: vmName,
-                imageName: pendingJob.imageName,
-                cpu: pendingJob.cpu,
-                memory: pendingJob.memory,
+                imageName: plan.imageName,
+                cpu: plan.cpu,
+                memory: plan.memory,
                 forced: force
             )
             return .json(response, encoder: apiEncoder)
@@ -183,8 +184,8 @@ extension ExecutorServer {
                     started: false,
                     jobId: workflowJob.id,
                     hostname: settings.hostname,
-                    cpu: pendingJob.cpu,
-                    memory: pendingJob.memory,
+                    cpu: plan.cpu,
+                    memory: plan.memory,
                     forced: force,
                     reason: .atCapacity,
                     message: "Insufficient aggregate resources: CPU \(cpuUsed)/\(cpuLimit), memory \(memoryUsed)/\(memoryLimit) MB."
@@ -197,7 +198,7 @@ extension ExecutorServer {
 
     /// Maps a job's GitHub labels to what this executor would do with it, for the
     /// `GET /api/v1/github/queued-jobs` response.
-    func queuedJobDTO(for job: GitHubQueuedJob) -> GitHubQueuedJobDTO {
+    nonisolated func queuedJobDTO(for job: GitHubQueuedJob) -> GitHubQueuedJobDTO {
         let workflowJob = WorkflowJob(id: job.id, action: .queued, labels: job.labels)
         var plan: ExecutorJobPlan?
         var mismatchReason: String?

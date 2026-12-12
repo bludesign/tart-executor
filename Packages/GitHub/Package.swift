@@ -33,6 +33,5 @@ let package = Package(
             "GitHubDomain",
             .product(name: "LoggingDomain", package: "Logging")
         ])
-    ],
-    swiftLanguageModes: [.v5]
+    ]
 )

@@ -1,7 +1,7 @@
 import Foundation
 import LoggingDomain
-import struct os.OSAllocatedUnfairLock
 import SSHDomain
+import Synchronization
 @testable import VirtualMachineData
 import VirtualMachineDomain
 import XCTest
@@ -75,7 +75,7 @@ private enum ConfigurationFailure: LocalizedError {
 }
 
 private final class ConfigurationLogger: Logger {
-    private let storage = OSAllocatedUnfairLock(initialState: [String]())
+    private let storage = Mutex([String]())
     var errors: [String] { storage.withLock { $0 } }
 
     func info(_: String, parameters _: [String: String]?) {}
@@ -88,7 +88,8 @@ private final class ConfiguringVirtualMachine: VirtualMachine {
     let name = "tart-executor-test-clone"
     let canStart = true
     let runnerLabels: String? = nil
-    private(set) var operations = [String]()
+    private let operationLog = Mutex([String]())
+    var operations: [String] { operationLog.withLock { $0 } }
     private let failure: ConfigurationFailure?
     private let deletionFails: Bool
 
@@ -99,16 +100,16 @@ private final class ConfiguringVirtualMachine: VirtualMachine {
 
     func start(netBridgedAdapter _: String?, isHeadless _: Bool) async throws {}
     func setCpu(_: Int) async throws {
-        operations.append("cpu")
+        operationLog.withLock { $0.append("cpu") }
         if failure == .cpu { throw ConfigurationFailure.cpu }
     }
     func setMemory(_: Int) async throws {
-        operations.append("memory")
+        operationLog.withLock { $0.append("memory") }
         if failure == .memory { throw ConfigurationFailure.memory }
     }
     func clone(named _: String, isInsecure _: Bool) async throws -> VirtualMachine { self }
     func delete() async throws {
-        operations.append("delete")
+        operationLog.withLock { $0.append("delete") }
         if deletionFails { throw ConfigurationFailure.cleanup }
     }
     func getIPAddress(shouldUseArpResolver _: Bool) async throws -> String { "127.0.0.1" }

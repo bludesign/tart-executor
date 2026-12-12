@@ -205,7 +205,11 @@ Each pass requests a fresh queued-job scan, checks an unknown job's exact GitHub
 
 Before provisioning a recovered job, the router checks every executor's job inventory. Jobs already owned by an executor are left there, including queued jobs waiting to retry VM startup. If any executor's inventory is unavailable, new recovery provisioning waits until ownership can be checked; exact status checks for tracked jobs can still run. This prevents a router restart from creating a duplicate runner on another host.
 
-Discovery remains bounded by `github.scan` repository, run, time, and rate-limit limits. If the recent-run page is full, the scanner also checks separate queued and in-progress run pages so newer completed runs cannot hide an older stuck job. Each extra page still uses `runsPerRepository`, and only the first 100 jobs of a run are inspected; other run states outside the recent page can also be missed. Read `warnings`, `truncated`, and `scannedAt` when diagnosing a scan. Even `refresh=true` may return an older snapshot after a failed refresh; automatic recovery rejects stale results.
+The `github.scan` settings bound the number of repositories and runs, elapsed time, and API requests. If the recent-run page is full, the scanner also checks separate queued and in-progress run pages so newer completed runs cannot hide an older stuck job. Each extra page still uses `runsPerRepository`. The scanner inspects only the first 100 jobs of a run and may miss other run states outside the recent page.
+
+When GitHub throttles requests, the scanner pauses discovery, display enrichment, and exact job lookups. It honors `Retry-After` in seconds or HTTP-date format and waits for the primary quota to reset when exhausted. Without a usable deadline, it waits at least one minute. Repeated secondary limits increase the delay. Setting `rateLimitFloor` to zero still respects GitHub's limits.
+
+Check `warnings`, `truncated`, and `scannedAt` when diagnosing a scan. Even `refresh=true` can return an older snapshot after a failed refresh. Automatic recovery rejects stale results. Exact job lookups report unavailable during a pause because scheduling decisions require a fresh answer.
 
 If a router delivery times out or an old allocation is still being deleted, the router holds the job. Manual dispatch reports `reason: uncertain`. Check `uncertainHost` on the router job for the last attempted executor. The router checks all executor inventories and waits at least 15 seconds before retrying a missing allocation. When GitHub reconciliation and repository details are available, it also verifies that GitHub still reports the job as queued. Avoid forcing a replacement while delivery is unresolved.
 
@@ -463,7 +467,7 @@ swift --version
 swift build
 ```
 
-All packages use Swift tools 6.4. GitHub, VirtualMachine, RouterApp and ExecutorApp keep Swift 5 language mode until their shared state and task isolation are ready for Swift 6 concurrency checks.
+All packages use Swift tools 6.4 and Swift 6 language mode. The release workflow uses Ruby 3.4.13 from `.tool-versions` and Bundler 2.7.2 from `Gemfile.lock`.
 
 ### Resolving SSH dependencies
 

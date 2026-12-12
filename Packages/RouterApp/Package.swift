@@ -31,6 +31,5 @@ let package = Package(
             "RouterApp",
             .product(name: "TartCommon", package: "TartCommon")
         ])
-    ],
-    swiftLanguageModes: [.v5]
+    ]
 )

@@ -6,6 +6,7 @@ import TartCommon
 extension ExecutorJobHandler {
     struct PendingJobRetry {
         let token: UUID
+        let job: ExecutorPendingJob
         let task: Task<Void, Never>
         var checkingStatus = false
     }
@@ -46,24 +47,30 @@ extension ExecutorJobHandler {
         pendingJob.reservation = nil
         pendingJob.needsStatusCheck = true
         let token = UUID()
-        let task = Task { [weak self, waitForPendingJobRetry] in
+        let task = Task { [weak self, waitForPendingJobRetry, id = pendingJob.id] in
             do {
                 // A failed image pull or boot must not spin indefinitely at full speed.
                 try await waitForPendingJobRetry()
                 try Task.checkCancellation()
-                await self?.retryPendingJob(pendingJob, token: token)
+                await self?.retryPendingJob(id: id, token: token)
             } catch {
                 // Completion, cancellation, or a new VM makes the retry unnecessary.
             }
         }
-        pendingJobRetries[pendingJob.id] = PendingJobRetry(token: token, task: task)
+        pendingJobRetries[pendingJob.id] = PendingJobRetry(token: token, job: pendingJob, task: task)
     }
 
-    private func retryPendingJob(_ pendingJob: ExecutorPendingJob, token: UUID) {
-        guard pendingJobRetries[pendingJob.id]?.token == token else { return }
-        pendingJobRetries.removeValue(forKey: pendingJob.id)
-        guard pendingJobs[pendingJob.id] === pendingJob, inProgressJobs[pendingJob.id] == nil,
-              !activeJobs.values.contains(where: { $0.jobId == pendingJob.id }) else { return }
+    // Keep the pending job on the actor. Only its ID and the attempt token leave for the wait or lookup.
+    private func takeRetry(id: Int, token: UUID) -> ExecutorPendingJob? {
+        guard let retry = pendingJobRetries[id], retry.token == token else { return nil }
+        pendingJobRetries[id] = nil
+        guard pendingJobs[id] === retry.job else { return nil }
+        return retry.job
+    }
+
+    private func retryPendingJob(id: Int, token: UUID) {
+        guard let pendingJob = takeRetry(id: id, token: token), inProgressJobs[id] == nil,
+              !activeJobs.values.contains(where: { $0.jobId == id }) else { return }
         logger.info("Job Executor Retrying Pending Job", pendingJob: pendingJob)
         fillCapacity()
     }
@@ -72,17 +79,16 @@ extension ExecutorJobHandler {
     // should not rely on the state GitHub reported before a long maintenance window.
     private func verifyBeforeRetry(_ job: ExecutorPendingJob, repository: String, provider: GitHubQueuedJobsProviding) {
         let token = UUID()
-        let task = Task { [weak self] in
-            let result = try? await provider.job(id: job.id, repository: repository)
+        let task = Task { [weak self, id = job.id] in
+            let result = try? await provider.job(id: id, repository: repository)
             guard !Task.isCancelled else { return }
-            await self?.verifiedRetry(job, repository: repository, token: token, status: result)
+            await self?.verifiedRetry(id: id, repository: repository, token: token, status: result)
         }
-        pendingJobRetries[job.id] = .init(token: token, task: task, checkingStatus: true)
+        pendingJobRetries[job.id] = .init(token: token, job: job, task: task, checkingStatus: true)
     }
 
-    private func verifiedRetry(_ job: ExecutorPendingJob, repository: String, token: UUID, status: GitHubJobStatus?) {
-        guard pendingJobRetries[job.id]?.token == token, pendingJobs[job.id] === job else { return }
-        pendingJobRetries[job.id] = nil
+    private func verifiedRetry(id: Int, repository: String, token: UUID, status: GitHubJobStatus?) {
+        guard let job = takeRetry(id: id, token: token) else { return }
         defer { fillCapacity() }
         guard let status, status.id == job.id, status.repository.caseInsensitiveCompare(repository) == .orderedSame else {
             schedulePendingJobRetry(job)
@@ -133,8 +139,7 @@ extension ExecutorJobHandler {
         let labels = status.labels.isEmpty ? job.workflowJob.labels : status.labels
         let event = ExecutorPendingJob(
             workflowJob: WorkflowJob(id: job.id, action: action, labels: labels, github: status.context),
-            imageName: job.imageName, netBridgedAdapter: job.netBridgedAdapter, isInsecure: job.isInsecure,
-            isHeadless: job.isHeadless, cpu: job.cpu, memory: job.memory
+            plan: job.plan, netBridgedAdapter: job.netBridgedAdapter, isHeadless: job.isHeadless
         )
         _ = handle(pendingJob: event, runnerName: status.runnerName)
     }

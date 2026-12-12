@@ -14,7 +14,7 @@ final class PendingJobRecoveryTests: XCTestCase {
         try await eventually { await retry.waiterCount == 1 }
         await handler.setPaused(true)
         await retry.release()
-        try await eventually { await handler.pendingJobRetries.isEmpty }
+        try await eventually { await handler.pendingRetryCount == 0 }
         _ = await handler.handle(pendingJob: makeJob(id: 2))
         let cancelled = await handler.cancel(jobId: 2)
         let status = await handler.jobStatus
@@ -33,15 +33,14 @@ final class PendingJobRecoveryTests: XCTestCase {
             let provider = RecoveryVMProvider(firstAttempt: failure)
             let retry = RetryGate()
             let handler = makeHandler(provider: provider, retry: retry)
-            let job = makeJob(id: 1)
-
-            _ = await handler.handle(pendingJob: job)
+            _ = await handler.handle(pendingJob: makeJob(id: 1))
             try await eventually { await retry.waiterCount == 1 }
 
             let status = await handler.jobStatus
             XCTAssertEqual(status.virtualMachines, 0)
             XCTAssertEqual(status.pendingJobs, 1)
-            XCTAssertFalse(job.didStart)
+            let job = await handler.job(id: 1)
+            XCTAssertEqual(job?.didStart, false)
             let attemptsBeforeRetry = await provider.attempts.jobIds
             XCTAssertEqual(attemptsBeforeRetry, [1])
 
@@ -149,8 +148,7 @@ final class PendingJobRecoveryTests: XCTestCase {
         let handler = makeHandler(provider: provider, retry: retry)
         let job = makeJob(id: 1)
 
-        let firstName = await handler.start(pendingJob: job)
-        let duplicateName = await handler.start(pendingJob: job)
+        let (firstName, duplicateName) = await handler.startTwice(job)
         try await eventually { await provider.attempts.jobIds.count == 1 }
         let status = await handler.jobStatus
 
@@ -172,15 +170,12 @@ final class PendingJobRecoveryTests: XCTestCase {
         }
     }
 
-    private func makeJob(id: Int, action: WorkflowAction = .queued) -> ExecutorPendingJob {
+    private func makeJob(id: Int, action: WorkflowAction = .queued) -> sending ExecutorPendingJob {
         ExecutorPendingJob(
             workflowJob: WorkflowJob(id: id, action: action, labels: ["tartelet", "image"]),
-            imageName: "image",
+            plan: .init(imageName: "image", cpu: 2, memory: 4_096, isInsecure: false),
             netBridgedAdapter: nil,
-            isInsecure: false,
-            isHeadless: true,
-            cpu: 2,
-            memory: 4_096
+            isHeadless: true
         )
     }
 
@@ -193,6 +188,12 @@ final class PendingJobRecoveryTests: XCTestCase {
             }
             await Task.yield()
         }
+    }
+}
+
+private extension ExecutorJobHandler {
+    func startTwice(_ job: ExecutorPendingJob) -> (String, String) {
+        (start(pendingJob: job), start(pendingJob: job))
     }
 }
 

@@ -60,9 +60,18 @@ actor ReconciliationGate {
 
     init(arrival: XCTestExpectation) { self.arrival = arrival }
 
+    /// Hold the first reply after the executor has accepted the job, without blocking URLSession.
+    nonisolated func delayedAdmission(in session: URLSession) -> RouterJobHandler.AdmissionRequest {
+        { request in
+            let (_, response) = try await session.data(for: request)
+            await self.wait()
+            return response
+        }
+    }
+
     func wait() async {
+        guard !released, continuation == nil else { return }
         arrival.fulfill()
-        guard !released else { return }
         await withCheckedContinuation { continuation = $0 }
     }
 
@@ -88,7 +97,6 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     private struct State {
         var capturedRequests = [CapturedRequest]()
-        var sendGate: ReconciliationGate?
         var activeMachines = 0
         var cpuUsed = 0
         var memoryUsed = 0
@@ -106,7 +114,6 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
     }
 
     static func setCancelledAssignments(_ ids: [Int]) { state.withLock { $0.cancelledAssignments = ids } }
-    static func setSendGate(_ gate: ReconciliationGate) { state.withLock { $0.sendGate = gate } }
     static func setStatus(_ status: TartHostStatus, hostname: String) {
         state.withLock { $0.hostStatuses[hostname] = status }
     }
@@ -121,14 +128,14 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
 
     override func startLoading() {
         let body = request.httpBody ?? readBodyStream()
-        let gate = Self.state.withLock { state -> ReconciliationGate? in
+        Self.state.withLock { state in
             let hostname = request.url?.host ?? ""
             state.capturedRequests.append(.init(
                 hostname: hostname, path: request.url?.path ?? "", body: body,
                 authorization: request.value(forHTTPHeaderField: "Authorization")
             ))
-            guard request.url?.path == "/router" else { return nil }
-            if let code = state.replies[hostname + "/router"], code >= 400 { return nil }
+            guard request.url?.path == "/router" else { return }
+            if let code = state.replies[hostname + "/router"], code >= 400 { return }
             if let payload = try? JSONDecoder().decode(WebhookResponse.self, from: body) {
                 let job = WorkflowJob(id: payload.workflow_job.id, action: .queued, labels: payload.workflow_job.labels)
                 if var status = state.hostStatuses[hostname] {
@@ -141,17 +148,8 @@ final class HandlerReconciliationURLProtocol: URLProtocol {
                     state.memoryUsed += job.memory ?? 0
                 }
             }
-            defer { state.sendGate = nil }
-            return state.sendGate
         }
-        if let gate {
-            Task {
-                await gate.wait()
-                respond()
-            }
-        } else {
-            respond()
-        }
+        respond()
     }
 
     private func readBodyStream() -> Data {

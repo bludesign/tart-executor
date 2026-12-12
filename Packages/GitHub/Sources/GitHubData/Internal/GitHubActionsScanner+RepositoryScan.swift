@@ -1,14 +1,11 @@
 import Foundation
 import GitHubDomain
 
-// The per-repository scan. Internal rather than file-private so it lives outside the actor's
-// main file; every member here is `nonisolated` and touches only immutable state.
+// Each worker owns its result. The scanner checks the shared cooldown at the HTTP boundary.
 // MARK: - Repository scanning (off-actor)
 
 extension GitHubActionsScanner {
-    /// Fetches one repository's unfinished runs and the queued jobs inside them. `nonisolated`
-    /// so the concurrency window is real — an actor-isolated version would run these one at a
-    /// time no matter how many tasks the group holds.
+    /// Fetches one repository's unfinished runs and the queued jobs inside them.
     nonisolated func scanRepository(
         _ repository: String,
         token: String,
@@ -111,11 +108,15 @@ extension GitHubActionsScanner {
     ) {
         if let rateLimit = outcome.rateLimit { result.rateLimit = rateLimit }
         if let update = outcome.cacheUpdate { result.cacheUpdates[url.absoluteString] = update }
-        if let warning = outcome.warning {
+        if let warning = outcome.warning, outcome.value == nil {
             result.warnings.append(warning)
             result.truncated = true
         }
         if outcome.tokenRejected { result.tokenRejected = true }
+        if outcome.throttled {
+            result.exhausted = true
+            result.throttleWarning = outcome.warning
+        }
         if let remaining = outcome.rateLimit?.remaining, remaining < rateLimitFloor {
             result.exhausted = true
         }

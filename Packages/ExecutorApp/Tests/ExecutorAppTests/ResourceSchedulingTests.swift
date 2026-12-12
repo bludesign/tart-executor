@@ -11,7 +11,7 @@ final class ResourceSchedulingTests: XCTestCase {
         let running = makeJob(id: 1, action: .routerStart, cpu: 2, memory: 4_096)
         _ = await handler.handle(pendingJob: running)
         await handler.setPaused(true)
-        let duplicate = await handler.handle(pendingJob: running)
+        let duplicate = await handler.handle(pendingJob: makeJob(id: 1, action: .routerStart, cpu: 2, memory: 4_096))
         let accepted = await handler.handle(pendingJob: makeJob(id: 2, action: .routerStart, cpu: 2, memory: 4_096))
         let status = await handler.jobStatus
         let active = await handler.activeJobs.values.first
@@ -30,18 +30,18 @@ final class ResourceSchedulingTests: XCTestCase {
         let first = makeJob(id: 1, action: .queued, cpu: 7, memory: 24_576)
         let blocked = makeJob(id: 2, action: .queued, cpu: 7, memory: 24_576)
         let small = makeJob(id: 3, action: .queued, cpu: 2, memory: 4_096)
-        for job in [first, blocked, small] {
-            _ = await handler.handle(pendingJob: job)
-        }
+        _ = await handler.handle(pendingJob: first)
+        _ = await handler.handle(pendingJob: blocked)
+        _ = await handler.handle(pendingJob: small)
         let paused = await handler.jobStatus
         XCTAssertEqual(paused.pendingJobs, 3)
         XCTAssertEqual(paused.virtualMachines, 0)
         await handler.setPaused(false)
         await handler.setPaused(false)
         let resumed = await handler.jobStatus
-        XCTAssertTrue(first.didStart)
-        XCTAssertFalse(blocked.didStart)
-        XCTAssertTrue(small.didStart)
+        let jobs = await handler.jobsSnapshot()
+        XCTAssertEqual(jobs.filter(\.didStart).map(\.id), [1, 3])
+        XCTAssertEqual(jobs.filter { !$0.didStart }.map(\.id), [2])
         XCTAssertEqual(resumed.virtualMachines, 2)
         XCTAssertEqual(resumed.cpuUsed, 9)
         await handler.cancelAll()
@@ -85,8 +85,9 @@ final class ResourceSchedulingTests: XCTestCase {
         let status = await handler.jobStatus
         XCTAssertEqual(status.virtualMachines, 2)
         XCTAssertEqual(status.startedPendingJobs, 1)
-        XCTAssertFalse(blocked.didStart)
-        XCTAssertTrue(small.didStart)
+        let jobs = await handler.jobsSnapshot()
+        XCTAssertEqual(jobs.first { $0.id == 2 }?.didStart, false)
+        XCTAssertEqual(jobs.first { $0.id == 3 }?.didStart, true)
         await handler.cancelAll()
     }
 
@@ -121,19 +122,16 @@ final class ResourceSchedulingTests: XCTestCase {
         action: WorkflowAction,
         cpu: Int?,
         memory: Int?
-    ) -> ExecutorPendingJob {
+    ) -> sending ExecutorPendingJob {
         ExecutorPendingJob(
             workflowJob: WorkflowJob(
                 id: id,
                 action: action,
                 labels: ["tartelet", "image"]
             ),
-            imageName: "image",
+            plan: .init(imageName: "image", cpu: cpu, memory: memory, isInsecure: false),
             netBridgedAdapter: nil,
-            isInsecure: false,
-            isHeadless: true,
-            cpu: cpu,
-            memory: memory
+            isHeadless: true
         )
     }
 }

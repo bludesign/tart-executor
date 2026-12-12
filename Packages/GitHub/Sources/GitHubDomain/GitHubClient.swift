@@ -1,6 +1,6 @@
 import Foundation
 
-public protocol GitHubClient {
+public protocol GitHubClient: Sendable {
     func getAppAccessToken(runnerScope: GitHubRunnerScope) async throws -> GitHubAppAccessToken
     func getRunnerRegistrationToken(
         with appAccessToken: GitHubAppAccessToken,

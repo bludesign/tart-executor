@@ -52,6 +52,33 @@ final class ObservationAPITests: XCTestCase {
         XCTAssertTrue(jobs.isEmpty)
     }
 
+    func testConcurrentDispatchesShareOneReservationAndReportItsPlan() async throws {
+        let server = ExecutorServer(logger: APILogger(), virtualMachineProvider: LifecycleStore(), settings: APISettings())
+        let dispatch = ExecutorDispatchRequest(id: 42, labels: ["runner", "image", "cpu:3", "memory:6144"], force: false)
+        let body = try JSONEncoder.api.encode(dispatch)
+        let first = request(path: "/api/v1/jobs/dispatch", body: body, token: "test-token")
+        let second = request(path: "/api/v1/jobs/dispatch", body: body, token: "test-token")
+        async let firstResponse = server.dispatchResponse(for: first)
+        async let secondResponse = server.dispatchResponse(for: second)
+        let responses = await [firstResponse, secondResponse]
+        let status = await server.jobHandler.jobStatus
+        await server.jobHandler.cancelAll()
+
+        XCTAssertEqual(status.virtualMachines, 1)
+        XCTAssertEqual(status.cpuUsed, 3)
+        XCTAssertEqual(status.memoryUsed, 6_144)
+        let accepted = try XCTUnwrap(responses.first { $0.statusCode == .ok })
+        let rejected = try XCTUnwrap(responses.first { $0.statusCode == .conflict })
+        let started = try await JSONDecoder.api.decode(ExecutorDispatchResponse.self, from: accepted.bodyData)
+        let duplicate = try await JSONDecoder.api.decode(ExecutorDispatchResponse.self, from: rejected.bodyData)
+        XCTAssertTrue(started.started)
+        XCTAssertEqual(started.imageName, "image")
+        XCTAssertEqual(started.cpu, 3)
+        XCTAssertEqual(started.memory, 6_144)
+        XCTAssertEqual(duplicate.reason, .virtualMachineExists)
+        XCTAssertEqual(duplicate.vmName, started.vmName)
+    }
+
     func testRunnerEventsRequireAuthenticationAndValidIdentity() async throws {
         let server = makeServer()
         let path = "/api/v1/github/runner-events"

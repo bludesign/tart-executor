@@ -39,8 +39,9 @@ public actor GitHubActionsScanner: GitHubQueuedJobsProviding {
         var warnings: [String] = []
         var truncated = false
         var rateLimit: RateLimit?
-        /// The remaining request budget fell below the configured floor.
+        /// The quota fell below the configured floor or GitHub paused requests.
         var exhausted = false
+        var throttleWarning: String?
         /// GitHub rejected the installation token; it needs renewing.
         var tokenRejected = false
     }
@@ -64,6 +65,7 @@ public actor GitHubActionsScanner: GitHubQueuedJobsProviding {
     var runDetailCache = [String: (value: GitHubWorkflowRunDetails, fetchedAt: Date)]()
     var runDetailTasks = [String: Task<GitHubWorkflowRunDetails, Error>]()
     var displayRateLimit: (value: RateLimit, checkedAt: Date)?
+    var cooldown = GitHubRequestCooldown()
     var activeDisplayRequests = 0
     var displayRequestWaiters = [CheckedContinuation<Void, Never>]()
 
@@ -84,16 +86,20 @@ public actor GitHubActionsScanner: GitHubQueuedJobsProviding {
     }
 
     public func queuedJobs(refresh: Bool) async throws -> GitHubQueuedJobsSnapshot {
+        if let warning = cooldown.warning {
+            guard let snapshot else { throw GitHubScanError.repositoryListUnavailable(warning) }
+            return pausedSnapshot(snapshot, warning: warning)
+        }
         if !refresh, let snapshot {
             if Date().timeIntervalSince(snapshot.scannedAt) < configuration.cacheSeconds {
                 return snapshot
             }
             // Serve what we have and refresh behind it. A full scan can take tens of seconds and
             // the caller is holding an HTTP connection open.
-            startBackgroundRefresh()
+            _ = startScan()
             return snapshot
         }
-        return try await coalescedScan()
+        return try await startScan().value
     }
 
     public func job(id: Int, repository: String) async throws -> GitHubJobStatus {
@@ -120,41 +126,32 @@ public actor GitHubActionsScanner: GitHubQueuedJobsProviding {
 
 private extension GitHubActionsScanner {
     /// Several callers arriving at once share one scan rather than each starting their own.
-    func coalescedScan() async throws -> GitHubQueuedJobsSnapshot {
-        if let inFlight {
-            return try await inFlight.value
-        }
-        let task = Task { try await self.scan() }
-        inFlight = task
-        defer { inFlight = nil }
-        do {
-            let result = try await task.value
-            snapshot = result
-            return result
-        } catch {
-            // A failed refresh must not discard a usable snapshot.
-            if let snapshot {
+    func startScan() -> Task<GitHubQueuedJobsSnapshot, Error> {
+        if let inFlight { return inFlight }
+        let task = Task {
+            defer { inFlight = nil }
+            do {
+                let result = try await scan()
+                snapshot = result
+                return result
+            } catch {
+                // All callers sharing a failed refresh see the same original snapshot.
+                guard let snapshot else { throw error }
+                if let warning = cooldown.warning { return pausedSnapshot(snapshot, warning: warning) }
                 return snapshot
             }
-            throw error
         }
-    }
-
-    func startBackgroundRefresh() {
-        guard inFlight == nil else { return }
-        let task = Task { try await self.scan() }
         inFlight = task
-        Task {
-            let result = try? await task.value
-            self.finishBackgroundRefresh(with: result)
-        }
+        return task
     }
 
-    func finishBackgroundRefresh(with result: GitHubQueuedJobsSnapshot?) {
-        inFlight = nil
-        if let result {
-            snapshot = result
-        }
+    func pausedSnapshot(_ previous: GitHubQueuedJobsSnapshot, warning: String) -> GitHubQueuedJobsSnapshot {
+        GitHubQueuedJobsSnapshot(
+            jobs: previous.jobs, scannedAt: previous.scannedAt, repositoriesScanned: previous.repositoriesScanned,
+            truncated: true, warnings: dedupedWarnings(previous.warnings + [warning]),
+            rateLimitRemaining: previous.rateLimitRemaining, rateLimitResetAt: previous.rateLimitResetAt,
+            runnerJobs: previous.runnerJobs
+        )
     }
 
     func scan() async throws -> GitHubQueuedJobsSnapshot {
@@ -172,7 +169,7 @@ private extension GitHubActionsScanner {
             warnings.append("Only the first \(configuration.maxRepositories) repositories were scanned.")
         }
 
-        // Child tasks work from local copies so they never contend on this actor.
+        // Hold a consistent view of conditional responses across concurrent repository scans.
         let cacheSnapshot = responseCache
         let runsPerRepository = configuration.runsPerRepository
         let rateLimitFloor = configuration.rateLimitFloor
@@ -184,6 +181,7 @@ private extension GitHubActionsScanner {
         var latestRateLimit: RateLimit?
         var scanned = 0
         var exhausted = false
+        var throttleWarning: String?
         var tokenRejected = false
 
         let scanOne: @Sendable (String) async -> RepositoryScanResult = { [self] repository in
@@ -214,9 +212,10 @@ private extension GitHubActionsScanner {
                 if result.truncated { truncated = true }
                 if let rateLimit = result.rateLimit { latestRateLimit = rateLimit }
                 if result.exhausted { exhausted = true }
+                if let warning = result.throttleWarning { throttleWarning = warning }
                 if result.tokenRejected { tokenRejected = true }
 
-                guard !exhausted, Date() < deadline, next < repositories.count else { continue }
+                guard !exhausted, cooldown.warning == nil, Date() < deadline, next < repositories.count else { continue }
                 let repository = repositories[next]
                 group.addTask { await scanOne(repository) }
                 next += 1
@@ -227,7 +226,15 @@ private extension GitHubActionsScanner {
             invalidateToken()
         }
         if let latestRateLimit { displayRateLimit = (latestRateLimit, Date()) }
-        if exhausted {
+        if let warning = cooldown.warning ?? throttleWarning {
+            // Only replace the queue with an empty one if we finished every required
+            // request. A response can use the last request and still complete the scan.
+            if scanned < repositories.count { truncated = true }
+            if truncated, jobs.isEmpty, runnerJobs.isEmpty {
+                throw GitHubScanError.repositoryListUnavailable(warning)
+            }
+            warnings.append(warning)
+        } else if exhausted {
             truncated = true
             warnings.append("Stopped early: fewer than \(configuration.rateLimitFloor) GitHub API requests remained.")
         } else if scanned < repositories.count {
@@ -321,7 +328,8 @@ extension GitHubActionsScanner {
                 invalidateToken()
             }
             guard let value = outcome.value else {
-                guard !collected.isEmpty else {
+                // Do not cache an incomplete installation list for the full repository TTL.
+                guard !outcome.throttled, !collected.isEmpty else {
                     throw GitHubScanError.repositoryListUnavailable(
                         outcome.warning ?? "Could not list the installation's repositories"
                     )
@@ -346,6 +354,7 @@ extension GitHubActionsScanner {
     }
 
     func accessToken() async throws -> String {
+        if let warning = cooldown.warning { throw GitHubJobLookupError.unavailable(warning) }
         if let cachedToken, Date().timeIntervalSince(cachedToken.fetchedAt) < Constants.tokenLifetime {
             return cachedToken.value
         }

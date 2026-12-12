@@ -17,10 +17,7 @@ extension ExecutorJobHandler {
         pendingJob.reservation = uuid
         let name = "\(ExecutorConstants.virtualMachineNamePrefix)\(pendingJob.id)-\(uuid.uuidString)"
         createdJobIDs[name] = pendingJob.id
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.execute(pendingJob, name: name, uuid: uuid)
-        }
+        let task = Task { await execute(pendingJob, name: name, uuid: uuid) }
         activeJobs[uuid] = ActiveJob(
             jobId: pendingJob.id, labels: pendingJob.workflowJob.labels, task: task,
             cpu: pendingJob.cpu, memory: pendingJob.memory, vmName: name, startedAt: Date(),
@@ -34,11 +31,12 @@ extension ExecutorJobHandler {
         do {
             try Task.checkCancellation()
             logger.info("Virtual Machine Creating", pendingJob: job, uuid: uuid)
-            machine = try await withDeadline(provisioningTimeout) { [virtualMachineProvider] in
+            let runnerLabels = job.workflowJob.labels.sorted().joined(separator: ",")
+            machine = try await withDeadline(provisioningTimeout) { [virtualMachineProvider, plan = job.plan] in
                 try Task.checkCancellation()
                 return try await virtualMachineProvider.createVirtualMachine(
-                    imageName: job.imageName, name: name, runnerLabels: job.workflowJob.labels.sorted().joined(separator: ","),
-                    isInsecure: job.isInsecure, cpu: job.cpu, memory: job.memory
+                    imageName: plan.imageName, name: name, runnerLabels: runnerLabels,
+                    isInsecure: plan.isInsecure, cpu: plan.cpu, memory: plan.memory
                 )
             }
         } catch {
@@ -125,7 +123,7 @@ extension ExecutorJobHandler {
 
 /// Always join the operation, even if cancellation races a successful clone. A timeout
 /// requests cancellation without losing a VM that still needs to be deleted.
-func withDeadline<Value>(_ timeout: Duration, operation: @escaping () async throws -> Value) async throws -> Value {
+func withDeadline<Value: Sendable>(_ timeout: Duration, operation: @escaping @Sendable () async throws -> Value) async throws -> Value {
     try Task.checkCancellation()
     let work = Task { try await operation() }
     let timer = Task {

@@ -27,12 +27,12 @@ extension LifecycleTests {
         ) { try await Task.sleep(for: .milliseconds(10)) }
     }
 
-    func job(_ id: Int, _ action: WorkflowAction = .queued, cpu: Int = 2, labels override: Set<String>? = nil) -> ExecutorPendingJob {
+    func job(_ id: Int, _ action: WorkflowAction = .queued, cpu: Int = 2, labels override: Set<String>? = nil) -> sending ExecutorPendingJob {
         let context = GitHubJobContext(workflowJobId: String(id), repository: "owner/repo", status: action.rawValue)
         return ExecutorPendingJob(
             workflowJob: .init(id: id, action: action, labels: override ?? labels, github: context),
-            imageName: "image", netBridgedAdapter: nil, isInsecure: false, isHeadless: true,
-            cpu: cpu, memory: 4_096
+            plan: .init(imageName: "image", cpu: cpu, memory: 4_096, isInsecure: false),
+            netBridgedAdapter: nil, isHeadless: true
         )
     }
 
@@ -337,7 +337,7 @@ extension LifecycleTests {
         let cancelled = await handler.cancel(jobId: 1)
         XCTAssertTrue(cancelled)
         try await wait { await handler.jobsSnapshot().isEmpty }
-        let retries = await handler.pendingJobRetries.count
+        let retries = await handler.pendingRetryCount
         XCTAssertEqual(retries, 0)
     }
 
@@ -368,7 +368,7 @@ extension LifecycleTests {
         XCTAssertEqual(creations, 100)
         XCTAssertEqual(deletions, 100)
         XCTAssertTrue(remaining.isEmpty)
-        let retries = await handler.pendingJobRetries.count
+        let retries = await handler.pendingRetryCount
         let bindings = await handler.createdJobIDs.count
         let status = await handler.jobStatus
         XCTAssertEqual(retries, 0)

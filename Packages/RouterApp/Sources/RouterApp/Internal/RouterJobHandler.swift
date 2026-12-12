@@ -3,6 +3,8 @@ import LoggingDomain
 import TartCommon
 
 actor RouterJobHandler {
+    typealias AdmissionRequest = @Sendable (URLRequest) async throws -> URLResponse
+
     struct StatusCounts {
         let pendingJobs: Int
         let pendingJobsUnsent: Int
@@ -25,6 +27,7 @@ actor RouterJobHandler {
     let reconciler: (any RouterGitHubReconciling)?
     let runnerLabels: Set<String>
     let session: URLSession
+    let requestAdmission: AdmissionRequest
     let executorApiToken: String?
     var completedJobs = [Int: Date]()
     var reconciledAt = [Int: Date]()
@@ -59,7 +62,11 @@ actor RouterJobHandler {
         availableStatuses.count
     }
 
-    init(hosts: [TartHost], logger: Logger, reconciler: (any RouterGitHubReconciling)? = nil, runnerLabels: Set<String> = [], session: URLSession = .shared, executorApiToken: String? = nil) {
+    init(
+        hosts: [TartHost], logger: Logger, reconciler: (any RouterGitHubReconciling)? = nil,
+        runnerLabels: Set<String> = [], session: URLSession = .shared, executorApiToken: String? = nil,
+        requestAdmission: AdmissionRequest? = nil
+    ) {
         self.hosts = hosts
         self.logger = logger
         self.reconciler = reconciler
@@ -69,6 +76,7 @@ actor RouterJobHandler {
         )
         self.runnerLabels = runnerLabels
         self.session = session
+        self.requestAdmission = requestAdmission ?? { try await session.data(for: $0).1 }
         self.executorApiToken = executorApiToken
     }
 
@@ -158,14 +166,15 @@ actor RouterJobHandler {
 
     func hostsSnapshot() -> [RouterHostDTO] {
         hosts.map { host in
-            RouterHostDTO(
+            let status = host.lastStatus
+            return RouterHostDTO(
                 hostname: host.hostname,
                 url: host.url.absoluteString,
                 priority: host.priority,
                 cpuLimit: host.cpuLimit,
                 memoryLimit: host.memoryLimit,
-                reachable: host.lastStatus != nil,
-                lastStatus: host.lastStatus
+                reachable: status != nil,
+                lastStatus: status
             )
         }
     }
@@ -218,7 +227,9 @@ actor RouterJobHandler {
                     }
                 }
             }
-            return await group.reduce(into: []) { $0.append($1) }
+            var results = [(Int, Result<TartHostStatus, Error>)]()
+            for await result in group { results.append(result) }
+            return results
         }
         for (index, result) in results {
             let host = hosts[index]

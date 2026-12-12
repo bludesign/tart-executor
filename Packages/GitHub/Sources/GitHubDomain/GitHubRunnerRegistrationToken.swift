@@ -1,6 +1,6 @@
 import Foundation
 
-public struct GitHubRunnerRegistrationToken {
+public struct GitHubRunnerRegistrationToken: Sendable {
     public let rawValue: String
 
     public init(_ rawValue: String) {

@@ -41,6 +41,5 @@ let package = Package(
             .product(name: "ShellDomain", package: "Shell"),
             .product(name: "SSHDomain", package: "SSH")
         ])
-    ],
-    swiftLanguageModes: [.v5]
+    ]
 )

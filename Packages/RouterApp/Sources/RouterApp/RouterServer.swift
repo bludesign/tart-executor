@@ -4,7 +4,7 @@ import Foundation
 import LoggingDomain
 import TartCommon
 
-public final class RouterServer {
+public actor RouterServer {
     private let decoder = JSONDecoder.api
     private var server: HTTPServer?
     let hosts: [TartHost]
@@ -23,7 +23,6 @@ public final class RouterServer {
     let startedAt = Date()
     let apiEncoder = JSONEncoder.api
     let apiDecoder = JSONDecoder.api
-    private(set) var listeningPort = 0
 
     public init(
         hosts: [TartHost], labels: Set<String>, hostname: String, apiToken: String?,
@@ -48,7 +47,6 @@ public final class RouterServer {
     }
 
     public func run(port: Int) async throws {
-        listeningPort = port
         let server = HTTPServer(port: UInt16(port))
         self.server = server
 
@@ -147,7 +145,7 @@ public final class RouterServer {
             }
         }
 
-        await registerManagementRoutes(on: server)
+        await registerManagementRoutes(on: server, port: port)
 
         updateTask = Task { [jobHandler] in
             while !Task.isCancelled {

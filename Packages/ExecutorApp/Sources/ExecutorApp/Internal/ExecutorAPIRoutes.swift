@@ -319,7 +319,7 @@ extension ExecutorServer {
 
     /// Returns a `401` response when a token is configured and the request is not authorized,
     /// otherwise `nil`.
-    func authorizationFailure(for request: HTTPRequest) -> HTTPResponse? {
+    nonisolated func authorizationFailure(for request: HTTPRequest) -> HTTPResponse? {
         guard APIAuth.isAuthorized(authorizationHeader: request.headers[.authorization], token: settings.apiToken) else {
             return .jsonError("Unauthorized", statusCode: .unauthorized)
         }
@@ -329,7 +329,7 @@ extension ExecutorServer {
     /// Builds a `VirtualMachineDTO` from a Tart listing item, deriving the owning job id for
     /// executor-managed VMs whose name follows the `tart-executor-<jobId>-<uuid>` convention and
     /// carrying through the state/size/source detail from `tart list --format json`.
-    func virtualMachineDTO(from item: VirtualMachineListItem, ipAddress: String?) async -> VirtualMachineDTO {
+    nonisolated func virtualMachineDTO(from item: VirtualMachineListItem, ipAddress: String?) async -> VirtualMachineDTO {
         let prefix = ExecutorConstants.virtualMachineNamePrefix
         let jobId = VirtualMachineIdentity.jobID(name: item.name, prefix: prefix)
         let attribution = await jobHandler.attribution(for: item.name)

@@ -2,7 +2,7 @@ import Foundation
 import ShellDomain
 import VirtualMachineDomain
 
-public final class Tart {
+public final class Tart: Sendable {
     let homeDirectory: URL
     private let shell: Shell
     private let executablePath: String?

@@ -78,10 +78,9 @@ final class RouterReconciliationTests: XCTestCase {
     func testOverlappingReconciliationAndUpdatesDoNotDuplicateInFlightDispatch() async {
         let sendStarted = expectation(description: "Recovered job send started")
         let gate = ReconciliationGate(arrival: sendStarted)
-        HandlerReconciliationURLProtocol.setSendGate(gate)
         let reconciler = StubReconciler(snapshot: snapshot(jobs: [queuedJob(id: 1)]))
         await reconciler.setStatus(jobStatus(id: 1))
-        let handler = await makeHandler(reconciler: reconciler, hosts: [makeHost()])
+        let handler = await makeHandler(reconciler: reconciler, hosts: [makeHost()], sendGate: gate)
         let recovery = Task { await handler.reconcileGitHubJobs() }
         await fulfillment(of: [sendStarted], timeout: 3)
 
@@ -125,11 +124,10 @@ final class RouterReconciliationTests: XCTestCase {
     func testReconciledCompletionDuringSendDoesNotCancelRunner() async {
         let sendStarted = expectation(description: "Executor send started")
         let gate = ReconciliationGate(arrival: sendStarted)
-        HandlerReconciliationURLProtocol.setSendGate(gate)
         let reconciler = StubReconciler(snapshot: snapshot(jobs: []))
         await reconciler.setStatus(jobStatus(id: 1, status: "completed"))
-        let handler = await makeHandler(reconciler: reconciler, hosts: [makeHost()])
-        let dispatch = Task {
+        let handler = await makeHandler(reconciler: reconciler, hosts: [makeHost()], sendGate: gate)
+        let dispatch = Task { [labels] in
             await handler.dispatch(
                 id: 1, labels: labels, pinnedHostname: nil, force: false, repository: "owner/repository"
             )
@@ -344,16 +342,18 @@ extension RouterReconciliationTests {
         )
     }
 
-    func makeHandler(reconciler: StubReconciler, hosts: [TartHost] = []) async -> RouterJobHandler {
+    func makeHandler(reconciler: StubReconciler, hosts: [TartHost] = [], sendGate: ReconciliationGate? = nil) async -> RouterJobHandler {
         await reconciler.setDefaultOwnership(hostnames: hosts.map(\.hostname))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [HandlerReconciliationURLProtocol.self]
+        let session = URLSession(configuration: configuration)
         return RouterJobHandler(
             hosts: hosts,
             logger: ReconciliationLogger(),
             reconciler: reconciler,
             runnerLabels: ["tartelet"],
-            session: URLSession(configuration: configuration), executorApiToken: "executor-token"
+            session: session, executorApiToken: "executor-token",
+            requestAdmission: sendGate?.delayedAdmission(in: session)
         )
     }
 
@@ -364,7 +364,7 @@ extension RouterReconciliationTests {
         )
     }
 
-    func pendingJob(id: Int, action: WorkflowAction) -> RouterPendingJob {
+    func pendingJob(id: Int, action: WorkflowAction) -> sending RouterPendingJob {
         RouterPendingJob(
             workflowJob: WorkflowJob(id: id, action: action, labels: labels),
             headers: [:], bodyData: Data(), pinnedHostname: nil, repository: "owner/repository"

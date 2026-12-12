@@ -1,4 +1,3 @@
-import Combine
 import FlyingFox
 import Foundation
 import GitHubDomain
@@ -6,7 +5,7 @@ import LoggingDomain
 import TartCommon
 import VirtualMachineDomain
 
-public protocol ExecutorServerSettings {
+public protocol ExecutorServerSettings: Sendable {
     var numberOfMachines: Int { get }
     var provisioningTimeoutSeconds: Int { get }
     var startupTimeoutSeconds: Int { get }
@@ -35,7 +34,7 @@ public extension ExecutorServerSettings {
     var idleTimeoutSeconds: Int { 600 }
 }
 
-final class ExecutorServer {
+actor ExecutorServer {
     private let decoder = JSONDecoder.api
     private let encoder = JSONEncoder()
     private var server: HTTPServer?
@@ -47,7 +46,6 @@ final class ExecutorServer {
 
     // Fleet webhook functionality
     let logger: Logger
-    private var executorServerTask: Task<(), any Error>?
     let jobHandler: ExecutorJobHandler
     let gitHubRunnerLabels: Set<String>
     let planner: ExecutorJobPlanner
@@ -55,7 +53,6 @@ final class ExecutorServer {
     /// which case the `/api/v1/github/*` routes answer `503`.
     let queuedJobsProvider: GitHubQueuedJobsProviding?
     private var observationTask: Task<Void, Never>?
-    private var cancellables = Set<AnyCancellable>()
     let settings: ExecutorServerSettings
     let virtualMachineProvider: VirtualMachineProvider
 

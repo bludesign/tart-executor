@@ -70,16 +70,12 @@ struct ExecutorJobPlanner: Sendable {
         for workflowJob: WorkflowJob,
         netBridgedAdapter: String?,
         isHeadless: Bool
-    ) throws -> ExecutorPendingJob {
-        let plan = try plan(for: workflowJob)
-        return ExecutorPendingJob(
+    ) throws -> sending ExecutorPendingJob {
+        ExecutorPendingJob(
             workflowJob: workflowJob,
-            imageName: plan.imageName,
+            plan: try plan(for: workflowJob),
             netBridgedAdapter: netBridgedAdapter,
-            isInsecure: plan.isInsecure,
-            isHeadless: isHeadless,
-            cpu: plan.cpu,
-            memory: plan.memory
+            isHeadless: isHeadless
         )
     }
 }

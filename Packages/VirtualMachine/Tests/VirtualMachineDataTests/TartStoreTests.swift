@@ -46,7 +46,7 @@ final class TartStoreTests: XCTestCase {
         let shell = StoreShell()
         for _ in 0..<100 {
             let provider = makeProvider(home, shell)
-            let machine = try await create(provider)
+            let machine = try await Self.create(provider, named: vmName)
             try await machine.delete()
             let remaining = try await provider.listVirtualMachines()
             XCTAssertTrue(remaining.isEmpty)
@@ -103,7 +103,7 @@ final class TartStoreTests: XCTestCase {
         let shell = StoreShell(names: ["base"], failure: .clone)
         let provider = try makeProvider(emptyStore(), shell)
         do {
-            _ = try await create(provider)
+            _ = try await Self.create(provider, named: vmName)
             XCTFail("Expected a clone failure")
         } catch {
             XCTAssertEqual(error as? StoreFailure, .clone)
@@ -118,7 +118,7 @@ final class TartStoreTests: XCTestCase {
         let shell = StoreShell(names: [vmName], failure: .clone)
         let provider = try makeProvider(emptyStore(), shell)
         do {
-            _ = try await create(provider)
+            _ = try await Self.create(provider, named: vmName)
             XCTFail("Expected a destination conflict")
         } catch {
             XCTAssertEqual((error as? CocoaError)?.code, .fileWriteFileExists)
@@ -132,7 +132,7 @@ final class TartStoreTests: XCTestCase {
             let shell = StoreShell(failure: failure)
             let provider = try makeProvider(emptyStore(), shell)
             do {
-                _ = try await create(provider)
+                _ = try await Self.create(provider, named: vmName)
                 XCTFail("Expected a cleanup failure")
             } catch let error as VirtualMachineCleanupError {
                 XCTAssertEqual(error.name, vmName)
@@ -146,7 +146,7 @@ final class TartStoreTests: XCTestCase {
         for stage in [StoreFailure.cancelPull, .cancelClone, .cancelCPU] {
             let shell = StoreShell(failure: stage)
             let provider = try makeProvider(emptyStore(), shell)
-            let task = Task { try await self.create(provider) }
+            let task = Task { [vmName] in try await Self.create(provider, named: vmName) }
             do {
                 _ = try await task.value
                 XCTFail("Expected cancellation during \(stage)")
@@ -207,7 +207,9 @@ final class TartStoreTests: XCTestCase {
         makeStoreTestProvider(tart: Tart(homeDirectory: home, shell: shell, executablePath: "/mock/tart"))
     }
 
-    private func create(_ provider: any VirtualMachineProvider) async throws -> VirtualMachine {
+    private static func create(
+        _ provider: any VirtualMachineProvider, named vmName: String
+    ) async throws -> VirtualMachine {
         try await provider.createVirtualMachine(
             imageName: "image", name: vmName, runnerLabels: nil, isInsecure: false, cpu: 2, memory: 4_096
         )

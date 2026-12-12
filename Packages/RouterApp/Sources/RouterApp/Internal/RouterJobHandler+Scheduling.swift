@@ -194,7 +194,7 @@ extension RouterJobHandler {
             request.setValue(value, forHTTPHeaderField: header.rawValue)
         }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (_, response) = try await session.data(for: request)
+        let response = try await requestAdmission(request)
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200:
             return true

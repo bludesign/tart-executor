@@ -1,7 +1,7 @@
 import Foundation
 
 /// A single job as tracked by the router.
-public struct RouterJobDTO: Codable {
+public struct RouterJobDTO: Codable, Sendable {
     public let id: Int
     public let action: WorkflowAction
     public let labels: [String]
@@ -95,7 +95,7 @@ public struct RouterDispatchResponse: Codable {
 }
 
 /// An executor (host) as tracked by the router, including its last-polled status.
-public struct RouterHostDTO: Codable {
+public struct RouterHostDTO: Codable, Sendable {
     public let hostname: String
     public let url: String
     public let priority: Int

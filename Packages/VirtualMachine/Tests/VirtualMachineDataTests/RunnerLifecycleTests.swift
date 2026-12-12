@@ -292,7 +292,11 @@ private actor RunnerConnection: SSHConnection {
     var owner = ""
     init(mode: Mode) { self.mode = mode }
     func setOwner(_ value: String) { owner = value }
-    func close() async throws { closes += 1 }
+    func close() async throws {
+        // A cancelled startup or idle probe must still give teardown a fresh task.
+        try Task.checkCancellation()
+        closes += 1
+    }
     func executeCommand(_ command: String) async throws {
         if mode == .setupFailure { throw RunnerTestError.failed }
         if command.contains("open -a Terminal") { setups += 1 }

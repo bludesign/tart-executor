@@ -11,7 +11,8 @@ final class JobObservationTests: XCTestCase {
         let context = GitHubJobContext(workflowJobId: "7", repository: "owner/repo", name: "Manual build")
         let pending = ExecutorPendingJob(
             workflowJob: .init(id: 7, action: .queued, labels: ["runner", "image"], github: context),
-            imageName: "image", netBridgedAdapter: nil, isInsecure: false, isHeadless: true, cpu: 2, memory: 4_096
+            plan: .init(imageName: "image", cpu: 2, memory: 4_096, isInsecure: false),
+            netBridgedAdapter: nil, isHeadless: true
         )
         let createdFor = await handler.dispatchAndReadCreation(pending)
         XCTAssertEqual(createdFor, context)

@@ -6,7 +6,7 @@ extension RouterServer {
     /// Registers the `/api/v1/*` management & debugging routes on the shared HTTP server.
     /// All routes except `health`, `openapi.yaml`, and `docs` require the bearer token when one
     /// is configured.
-    func registerManagementRoutes(on server: HTTPServer) async {
+    func registerManagementRoutes(on server: HTTPServer, port: Int) async {
         // MARK: Health & status
 
         await server.appendRoute("GET /api/v1/health") { [weak self] _ in
@@ -42,7 +42,7 @@ extension RouterServer {
             let response = RouterSettingsResponse(
                 hostname: hostname,
                 labels: labels.sorted(),
-                port: listeningPort,
+                port: port,
                 loggingEndpoint: nil,
                 authEnabled: apiToken?.isEmpty == false,
                 hosts: hosts.map { host in
@@ -242,7 +242,7 @@ extension RouterServer {
 
     /// Returns a `401` response when a token is configured and the request is not authorized,
     /// otherwise `nil`.
-    func authorizationFailure(for request: HTTPRequest) -> HTTPResponse? {
+    nonisolated func authorizationFailure(for request: HTTPRequest) -> HTTPResponse? {
         guard APIAuth.isAuthorized(authorizationHeader: request.headers[.authorization], token: apiToken) else {
             return .jsonError("Unauthorized", statusCode: .unauthorized)
         }

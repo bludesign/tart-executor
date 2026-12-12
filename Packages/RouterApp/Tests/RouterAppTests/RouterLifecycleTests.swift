@@ -9,11 +9,11 @@ extension RouterReconciliationTests {
         HandlerReconciliationURLProtocol.requests.filter { $0.path == "/router" }
     }
 
-    func fleet() async -> (RouterJobHandler, StubReconciler) {
+    func fleet(sendGate: ReconciliationGate? = nil) async -> (RouterJobHandler, StubReconciler) {
         let reconciler = StubReconciler(snapshot: snapshot(jobs: []))
         let handler = await makeHandler(reconciler: reconciler, hosts: [
             makeHost(hostname: "one"), makeHost(hostname: "two", priority: 1)
-        ])
+        ], sendGate: sendGate)
         for name in ["one.test", "two.test"] {
             HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0), hostname: name)
         }
@@ -103,8 +103,8 @@ extension RouterReconciliationTests {
     func testBulkCancellationRequiresExactAssignmentAcknowledgment() async {
         let (handler, _) = await fleet()
         let running = pendingJob(id: 7, action: .inProgress)
-        await handler.handleJob(job: running, runnerName: "vm-1")
         let labels = running.workflowJob.labels
+        await handler.handleJob(job: running, runnerName: "vm-1")
         HandlerReconciliationURLProtocol.setCancelledAssignments([6])
         let unconfirmed = await handler.cancelJobsWithLabels(labels)
         XCTAssertNil(unconfirmed)
@@ -118,17 +118,16 @@ extension RouterReconciliationTests {
     }
 
     func testBulkCancellationBlocksForceDuringAdmission() async {
-        let (handler, _) = await fleet()
         let sendStarted = expectation(description: "Executor send started")
         let gate = ReconciliationGate(arrival: sendStarted)
-        HandlerReconciliationURLProtocol.setSendGate(gate)
-        let delivery = Task {
+        let (handler, _) = await fleet(sendGate: gate)
+        let delivery = Task { [smallJobLabels] in
             await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: nil, force: false)
         }
         await fulfillment(of: [sendStarted], timeout: 3)
-        let cancel = Task { await handler.cancelJobsWithLabels(smallJobLabels) }
+        let cancel = Task { [smallJobLabels] in await handler.cancelJobsWithLabels(smallJobLabels) }
         let deadline = Date().addingTimeInterval(3)
-        while await handler.jobs[1]?.cancellationRequested != true, Date() < deadline { await Task.yield() }
+        while await handler.job(id: 1)?.cancellationRequested != true, Date() < deadline { await Task.yield() }
         let suspended = await handler.job(id: 1)
         XCTAssertEqual(suspended?.cancellationRequested, true)
         let forced = await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: "two", force: true)
@@ -149,11 +148,10 @@ extension RouterReconciliationTests {
     }
 
     func testCompletionDuringDispatchRetiresOnlyExactIdleGeneration() async throws {
-        let (handler, source) = await fleet()
         let sendStarted = expectation(description: "Executor send started")
         let gate = ReconciliationGate(arrival: sendStarted)
-        HandlerReconciliationURLProtocol.setSendGate(gate)
-        let delivery = Task {
+        let (handler, source) = await fleet(sendGate: gate)
+        let delivery = Task { [smallJobLabels] in
             await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: nil, force: false)
         }
         await fulfillment(of: [sendStarted], timeout: 3)
@@ -268,11 +266,10 @@ extension RouterReconciliationTests {
 
 extension RouterReconciliationTests {
     func testCancelDuringAdmissionWaitsForExecutorAndFailedCancelCanBeRetried() async throws {
-        let (handler, source) = await fleet()
         let sendStarted = expectation(description: "Executor send started")
         let gate = ReconciliationGate(arrival: sendStarted)
-        HandlerReconciliationURLProtocol.setSendGate(gate)
-        let delivery = Task {
+        let (handler, source) = await fleet(sendGate: gate)
+        let delivery = Task { [smallJobLabels] in
             await handler.dispatch(id: 1, labels: smallJobLabels, pinnedHostname: nil, force: false)
         }
         await fulfillment(of: [sendStarted], timeout: 3)
@@ -280,7 +277,7 @@ extension RouterReconciliationTests {
         HandlerReconciliationURLProtocol.setReply(409, hostname: "one.test", path: cancelPath)
         let cancel = Task { try await handler.cancelJob(id: 1) }
         let deadline = Date().addingTimeInterval(3)
-        while await handler.jobs[1]?.cancellationRequested != true, Date() < deadline { await Task.yield() }
+        while await handler.job(id: 1)?.cancellationRequested != true, Date() < deadline { await Task.yield() }
         let requested = await handler.job(id: 1)?.cancellationRequested
         XCTAssertEqual(requested, true)
         XCTAssertFalse(HandlerReconciliationURLProtocol.requests.contains { $0.path == cancelPath })

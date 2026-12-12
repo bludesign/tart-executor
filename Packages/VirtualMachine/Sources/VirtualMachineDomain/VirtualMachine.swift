@@ -13,7 +13,7 @@ public enum VirtualMachineProgress: Sendable {
     case activityUnknown
 }
 
-public protocol VirtualMachine {
+public protocol VirtualMachine: Sendable {
     var name: String { get }
     var canStart: Bool { get }
     var runnerLabels: String? { get }

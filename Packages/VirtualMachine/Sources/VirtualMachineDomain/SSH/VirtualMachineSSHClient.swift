@@ -23,7 +23,7 @@ private enum VirtualMachineSSHClientError: LocalizedError, CustomDebugStringConv
     }
 }
 
-public final class VirtualMachineSSHClient<SSHClientType: SSHClient> {
+public final class VirtualMachineSSHClient<SSHClientType: SSHClient>: Sendable {
     private let logger: Logger
     private let client: SSHClientType
     private let ipAddressReader: VirtualMachineIPAddressReader
@@ -108,7 +108,7 @@ public final class VirtualMachineSSHClient<SSHClientType: SSHClient> {
         }
     }
 
-    private func close(_ connection: SSHClientType.SSHConnectionType) async {
+    private func close(_ connection: sending SSHClientType.SSHConnectionType) async {
         do {
             // Teardown must still run when the VM stops or startup times out.
             try await Task { try await connection.close() }.value

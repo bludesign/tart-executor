@@ -88,7 +88,7 @@ extension TartVirtualMachineProvider: VirtualMachineProvider {
         name: String,
         cause: Error,
         logger: Logger,
-        cleanup: @escaping () async throws -> Void
+        cleanup: @escaping @Sendable () async throws -> Void
     ) async throws -> Never {
         do {
             // Always wait for cleanup, but give it a fresh task so cancellation during clone
