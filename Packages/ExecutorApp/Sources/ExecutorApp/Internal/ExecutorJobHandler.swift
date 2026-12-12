@@ -20,6 +20,7 @@ actor ExecutorJobHandler {
     let numberOfMachines: Int
     let cpuLimit: Int
     let totalMemory: Int
+    private(set) var paused = false
     var activeJobs = [UUID: ActiveJob]()
     var inProgressJobs = [Int: ExecutorPendingJob]()
     var pendingJobs = [Int: ExecutorPendingJob]()
@@ -41,7 +42,8 @@ actor ExecutorJobHandler {
             startedPendingJobs: pendingJobs.filter { $1.didStart }.count,
             virtualMachines: activeJobs.count,
             cpuUsed: activeJobs.reduce(0) { $0 + ($1.value.cpu ?? 0) },
-            memoryUsed: activeJobs.reduce(0) { $0 + ($1.value.memory ?? 0) }
+            memoryUsed: activeJobs.reduce(0) { $0 + ($1.value.memory ?? 0) },
+            paused: paused
         )
     }
 
@@ -65,8 +67,20 @@ actor ExecutorJobHandler {
         self.waitForPendingJobRetry = waitForPendingJobRetry
 
         Task {
-           await activeJobEnded()
+            await notifyRouter()
         }
+    }
+
+    /// Pause scheduling only. Active machines finish normally and pending work retains its place.
+    func setPaused(_ requested: Bool) {
+        guard paused != requested else { return }
+        paused = requested
+        logger.info(paused ? "Executor Paused" : "Executor Resumed")
+        if !paused {
+            // Several slots may have opened while paused. Check resources after each start.
+            while startNextPendingJob() {}
+        }
+        Task { await notifyRouter() }
     }
 
     func handle(pendingJob: ExecutorPendingJob) -> Bool {
@@ -211,6 +225,8 @@ extension ExecutorJobHandler {
             // success so the router does not send it elsewhere as well.
             return true
         }
+        // The router's last status poll may predate a pause. Decline so it can try another host.
+        guard !paused else { return false }
         guard hasVirtualMachineSlot else {
             logVirtualMachineLimitReached(pendingJob)
             return false
@@ -314,12 +330,10 @@ extension ExecutorJobHandler {
             schedulePendingJobRetry(pendingJob)
         }
         startNextPendingJob()
-        Task {
-            await activeJobEnded()
-        }
+        Task { await notifyRouter() }
     }
 
-    func activeJobEnded() async {
+    private func notifyRouter() async {
         guard let routerUrl = routerUrl.flatMap({ URL(string: $0) }) else { return }
         var request = URLRequest(url: routerUrl.appending(path: "runner"))
         request.httpMethod = "POST"

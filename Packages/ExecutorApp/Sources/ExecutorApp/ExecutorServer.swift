@@ -160,6 +160,7 @@ final class ExecutorServer {
             let labels = "{hostname=\"\(settings.hostname)\"}"
             let string = """
 tart_executor_in_progress_jobs\(labels) \(jobStatus.inProgressJobs)
+tart_executor_paused\(labels) \(jobStatus.paused ? 1 : 0)
 tart_executor_pending_jobs\(labels) \(jobStatus.pendingJobs)
 tart_executor_started_pending_jobs\(labels) \(jobStatus.startedPendingJobs)
 tart_executor_virtual_machines\(labels) \(jobStatus.virtualMachines)
@@ -190,7 +191,8 @@ tart_executor_memory_used\(labels) \(jobStatus.memoryUsed)
                 totalMemory: settings.totalMemory,
                 memoryUsed: jobStatus.memoryUsed,
                 defaultCpu: settings.defaultCpu,
-                defaultMemory: settings.defaultMemory
+                defaultMemory: settings.defaultMemory,
+                paused: jobStatus.paused
             )
 
             let body = try encoder.encode(status)

@@ -54,12 +54,16 @@ actor RouterJobHandler {
         jobs.reduce(0) { $0 + ($1.value.workflowJob.action == .queued ? 1 : 0) }
     }
 
+    private var availableStatuses: [TartHostStatus] {
+        hosts.compactMap(\.lastStatus).filter { $0.paused != true }
+    }
+
     var availableVirtualMachines: Int {
-        hosts.reduce(0) { $0 + (($1.lastStatus?.virtualMachineLimit ?? 0) - ($1.lastStatus?.activeVirtualMachines ?? 0)) }
+        availableStatuses.reduce(0) { $0 + ($1.virtualMachineLimit - $1.activeVirtualMachines) }
     }
 
     var availableHosts: Int {
-        hosts.reduce(0) { $0 + ($1.lastStatus != nil ? 1 : 0) }
+        availableStatuses.count
     }
 
     init(hosts: [TartHost], logger: Logger, reconciler: (any RouterGitHubReconciling)? = nil, runnerLabels: Set<String> = [], session: URLSession = .shared, executorApiToken: String? = nil) {

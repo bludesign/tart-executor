@@ -14,6 +14,8 @@ public struct TartHostStatus: Codable {
     /// Optional for compatibility with older executors.
     public let defaultCpu: Int?
     public let defaultMemory: Int?
+    /// Older executors omit this field and remain eligible for placement.
+    public let paused: Bool?
 
     public var totalJobs: Int {
         inProgressJobs + pendingJobs
@@ -30,7 +32,8 @@ public struct TartHostStatus: Codable {
         totalMemory: Int,
         memoryUsed: Int,
         defaultCpu: Int? = nil,
-        defaultMemory: Int? = nil
+        defaultMemory: Int? = nil,
+        paused: Bool? = nil
     ) {
         self.inProgressJobs = inProgressJobs
         self.pendingJobs = pendingJobs
@@ -43,6 +46,7 @@ public struct TartHostStatus: Codable {
         self.memoryUsed = memoryUsed
         self.defaultCpu = defaultCpu
         self.defaultMemory = defaultMemory
+        self.paused = paused
     }
 
     public var resourceCapacity: ResourceCapacity {

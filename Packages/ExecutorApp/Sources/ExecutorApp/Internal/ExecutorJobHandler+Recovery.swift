@@ -7,16 +7,18 @@ extension ExecutorJobHandler {
         let task: Task<Void, Never>
     }
 
-    func startNextPendingJob() {
-        guard hasVirtualMachineSlot else { return }
+    @discardableResult
+    func startNextPendingJob() -> Bool {
+        guard !paused, hasVirtualMachineSlot else { return false }
         let activeJobIds = Set(activeJobs.values.map(\.jobId))
         guard let pendingJob = pendingJobs.values
             .filter({ job in
                 !job.didStart && pendingJobRetries[job.id] == nil &&
                     !activeJobIds.contains(job.id) && hasResources(for: job)
             })
-            .min(by: { $0.queuedAt < $1.queuedAt }) else { return }
+            .min(by: { ($0.queuedAt, $0.id) < ($1.queuedAt, $1.id) }) else { return false }
         start(pendingJob: pendingJob)
+        return true
     }
 
     func cancelPendingJobRetry(id: Int) {

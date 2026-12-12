@@ -57,6 +57,20 @@ final class ResourceCapacityTests: XCTestCase {
 
         XCTAssertNil(status.defaultCpu)
         XCTAssertNil(status.defaultMemory)
+        XCTAssertNil(status.paused)
+    }
+
+    func testOldAndNewExecutorStatusesDecodeForTheRouterAndDashboard() throws {
+        for paused in [nil, false, true] as [Bool?] {
+            let status = ExecutorStatusResponse(
+                hostname: "executor", inProgressJobs: 1, pendingJobs: 0, startedPendingJobs: 0,
+                activeVirtualMachines: 1, virtualMachineLimit: 2, cpuLimit: 10, cpuUsed: 2,
+                totalMemory: 28_672, memoryUsed: 4_096, paused: paused
+            )
+            let data = try JSONEncoder.api.encode(status)
+            XCTAssertEqual(try JSONDecoder.api.decode(ExecutorStatusResponse.self, from: data).paused, paused)
+            XCTAssertEqual(try JSONDecoder().decode(TartHostStatus.self, from: data).paused, paused)
+        }
     }
 
     private func makeStatus() -> TartHostStatus {

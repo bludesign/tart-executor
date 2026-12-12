@@ -72,6 +72,8 @@ public enum DispatchSkipReason: String, Codable {
     /// A virtual machine for this job id already exists on this executor. Never overridden by
     /// `force` — cancel the job first if a replacement machine is really wanted.
     case virtualMachineExists = "virtual_machine_exists"
+    /// New VM starts are disabled on this executor, even for forced dispatches.
+    case paused
     /// The job is already queued or in progress here. Overridden by `force`.
     case alreadyTracked = "already_tracked"
     /// The executor has reached its VM, CPU, or memory capacity. Overridden by `force`, which
@@ -90,7 +92,7 @@ public struct ExecutorDispatchRequest: Codable {
     /// reordering, filtering, or normalisation produces a runner GitHub will not match, which
     /// leaves the job queued while the API reports success.
     public let labels: [String]
-    /// Bypasses the already-tracked and capacity guards. Never bypasses the existing-VM guard.
+    /// Bypasses tracking and capacity guards. Existing VMs and paused executors still block dispatch.
     public let force: Bool?
     public let repository: String?
     public let github: GitHubJobContext?
@@ -233,9 +235,19 @@ public struct GitHubQueuedJobsResponse: Codable {
     }
 }
 
+/// Desired and confirmed state for `POST /api/v1/pause`.
+public struct ExecutorPauseState: Codable {
+    public let paused: Bool
+
+    public init(paused: Bool) {
+        self.paused = paused
+    }
+}
+
 /// Response for `GET /api/v1/status` (richer than the root `/status`).
 public struct ExecutorStatusResponse: Codable {
     public let hostname: String
+    public let paused: Bool?
     public let inProgressJobs: Int
     public let pendingJobs: Int
     public let startedPendingJobs: Int
@@ -269,7 +281,8 @@ public struct ExecutorStatusResponse: Codable {
         defaultMemory: Int? = nil,
         diskTotalBytes: Int64? = nil,
         diskFreeBytes: Int64? = nil,
-        diskUsedBytes: Int64? = nil
+        diskUsedBytes: Int64? = nil,
+        paused: Bool? = nil
     ) {
         self.hostname = hostname
         self.inProgressJobs = inProgressJobs
@@ -286,6 +299,7 @@ public struct ExecutorStatusResponse: Codable {
         self.diskTotalBytes = diskTotalBytes
         self.diskFreeBytes = diskFreeBytes
         self.diskUsedBytes = diskUsedBytes
+        self.paused = paused
     }
 }
 

@@ -181,7 +181,7 @@ extension RouterServer {
                     jobId: dispatchRequest.id,
                     forced: force,
                     reason: .noHostAvailable,
-                    message: "No executor had capacity for this job. It stays queued and will be sent when one frees up."
+                    message: "No eligible executor is available. The job will stay queued until one can run it."
                 )
                 return .json(response, encoder: apiEncoder)
             }

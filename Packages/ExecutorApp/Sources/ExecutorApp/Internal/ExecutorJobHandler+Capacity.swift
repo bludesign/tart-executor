@@ -22,6 +22,7 @@ extension ExecutorJobHandler {
     }
 
     func startIfCapacityAllows(_ pendingJob: ExecutorPendingJob) {
+        guard !paused else { return }
         guard hasVirtualMachineSlot else {
             logVirtualMachineLimitReached(pendingJob)
             return

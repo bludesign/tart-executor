@@ -50,6 +50,7 @@ extension RouterJobHandler {
 
     func sendQueuedJob(_ job: RouterPendingJob) async {
         var foundPerJobEligibleHost = false
+        var foundUnpausedHost = false
         var foundResourceCapacity = false
         var foundVirtualMachineSlot = false
         for host in hosts {
@@ -60,6 +61,8 @@ extension RouterJobHandler {
             let requirements = job.resourceRequirements(for: lastStatus)
             guard job.hostCanRun(host, requirements: requirements) else { continue }
             foundPerJobEligibleHost = true
+            guard lastStatus.paused != true else { continue }
+            foundUnpausedHost = true
             guard lastStatus.resourceCapacity.canFit(requirements) else { continue }
             foundResourceCapacity = true
             guard lastStatus.activeVirtualMachines < lastStatus.virtualMachineLimit else { continue }
@@ -96,6 +99,8 @@ extension RouterJobHandler {
         }
         if !foundPerJobEligibleHost {
             logger.error("Job Router No Host Matches Per-Job Limits", job: job)
+        } else if !foundUnpausedHost {
+            logger.info("Job Router All Eligible Hosts Paused", job: job)
         } else if !foundResourceCapacity {
             logger.info("Job Router No Host Has Aggregate Resource Capacity", job: job)
         } else if !foundVirtualMachineSlot {

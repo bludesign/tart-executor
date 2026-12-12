@@ -43,9 +43,15 @@ extension ExecutorServer {
                 defaultMemory: settings.defaultMemory,
                 diskTotalBytes: disk?.totalBytes,
                 diskFreeBytes: disk?.freeBytes,
-                diskUsedBytes: disk?.usedBytes
+                diskUsedBytes: disk?.usedBytes,
+                paused: jobStatus.paused
             )
             return .json(response, encoder: apiEncoder)
+        }
+
+        await server.appendRoute("POST /api/v1/pause") { [weak self] request in
+            guard let self else { return .init(statusCode: .badGateway) }
+            return await pauseResponse(for: request)
         }
 
         await server.appendRoute("GET /api/v1/settings") { [weak self] request in
@@ -259,6 +265,17 @@ extension ExecutorServer {
 
         await server.appendRoute("GET /api/v1/docs") { _ in
             APIDocs.redocResponse(title: "tart-executor API")
+        }
+    }
+
+    func pauseResponse(for request: HTTPRequest) async -> HTTPResponse {
+        if let denied = authorizationFailure(for: request) { return denied }
+        do {
+            let state = try await apiDecoder.decode(ExecutorPauseState.self, from: request.bodyData)
+            await jobHandler.setPaused(state.paused)
+            return .json(state, encoder: apiEncoder)
+        } catch {
+            return .jsonError("Expected a boolean paused field", statusCode: .badRequest)
         }
     }
 

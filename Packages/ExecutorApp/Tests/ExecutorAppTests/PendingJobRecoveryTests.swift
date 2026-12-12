@@ -6,6 +6,28 @@ import VirtualMachineDomain
 import XCTest
 
 final class PendingJobRecoveryTests: XCTestCase {
+    func testExpiredRetryWaitsForResumeAndCancellationStillWorks() async throws {
+        let provider = RecoveryVMProvider(firstAttempt: .creationFailure)
+        let retry = RetryGate()
+        let handler = makeHandler(provider: provider, retry: retry)
+        _ = await handler.handle(pendingJob: makeJob(id: 1))
+        try await eventually { await retry.waiterCount == 1 }
+        await handler.setPaused(true)
+        await retry.release()
+        try await eventually { await handler.pendingJobRetries.isEmpty }
+        _ = await handler.handle(pendingJob: makeJob(id: 2))
+        let cancelled = await handler.cancel(jobId: 2)
+        let status = await handler.jobStatus
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(status.virtualMachines, 0)
+        XCTAssertEqual(status.pendingJobs, 1)
+        await handler.setPaused(false)
+        try await eventually { await provider.attempts.jobIds.count == 2 }
+        let attempts = await provider.attempts.jobIds
+        XCTAssertEqual(attempts, [1, 1])
+        await handler.cancelAll()
+    }
+
     func testCreationFailureStartupFailureAndEarlyStopRetryAfterBackoff() async throws {
         for failure in [RecoveryVMProvider.FirstAttempt.creationFailure, .startupFailure, .earlyStop] {
             let provider = RecoveryVMProvider(firstAttempt: failure)

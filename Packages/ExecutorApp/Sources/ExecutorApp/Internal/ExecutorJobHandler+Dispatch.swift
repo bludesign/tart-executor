@@ -8,6 +8,7 @@ import TartCommon
 enum ExecutorDispatchOutcome: Sendable {
     case started(vmName: String)
     case skippedVirtualMachineExists(vmName: String)
+    case skippedPaused
     case skippedAlreadyTracked(state: ExecutorJobState)
     case skippedAtCapacity(active: Int, limit: Int)
     case skippedInsufficientResources(cpuUsed: Int, cpuLimit: Int, memoryUsed: Int, memoryLimit: Int)
@@ -28,6 +29,7 @@ extension ExecutorJobHandler {
             return .skippedVirtualMachineExists(vmName: existingJob.vmName)
         }
 
+        guard !paused else { return .skippedPaused }
         if !force {
             if inProgressJobs[pendingJob.id] != nil {
                 logger.info("Job Dispatch Skipped Already Tracked", pendingJob: pendingJob, [

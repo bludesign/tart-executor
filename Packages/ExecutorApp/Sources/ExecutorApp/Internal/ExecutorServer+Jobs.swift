@@ -114,6 +114,19 @@ extension ExecutorServer {
                 statusCode: .conflict,
                 encoder: apiEncoder
             )
+        case .skippedPaused:
+            return .json(
+                ExecutorDispatchResponse(
+                    started: false,
+                    jobId: workflowJob.id,
+                    hostname: settings.hostname,
+                    forced: force,
+                    reason: .paused,
+                    message: "This executor is paused. Resume it or choose another executor."
+                ),
+                statusCode: .conflict,
+                encoder: apiEncoder
+            )
         case let .skippedAlreadyTracked(state):
             return .json(
                 ExecutorDispatchResponse(

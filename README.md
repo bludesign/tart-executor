@@ -224,7 +224,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 
 Send it to the router instead (`http://127.0.0.1:3251/api/v1/jobs/dispatch`) to have it placed on whichever executor has capacity, optionally pinning one with `"host": "server-1"`. Include `"repository": "bludesign/tart"` so the router can check its exact status later. Webhooks and automatic discovery supply this repository metadata automatically; older manual dispatches without it can only acquire it if a later scan finds the job.
 
-Pass the complete label set, including `cpu:`/`memory:` labels, unchanged: these become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards, but never the guard against an existing VM for that job ID. On the router, `force` clears attribution and queues the job again; executor capacity guards still apply, and duplicate protection is per host.
+Pass the complete label set, including `cpu:`/`memory:` labels, unchanged. These become the runner's registered labels. Removing or changing required labels can leave the VM idle while GitHub continues waiting. On the executor, `force` bypasses tracking and capacity guards. A pause or an existing VM for that job ID still blocks dispatch. On the router, `force` clears attribution and queues the job again. Executor capacity guards still apply, and duplicate protection is per host.
 
 ### Checking webhook ingress
 
@@ -266,7 +266,8 @@ Each service serves its own OpenAPI 3.1 spec and a browsable Redoc page:
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/v1/health` | Liveness and version |
-| GET | `/api/v1/status` | Job counts and capacity |
+| GET | `/api/v1/status` | Job counts, capacity, and pause state |
+| POST | `/api/v1/pause` | Pause or resume new VM starts (body `{"paused":true}` or `{"paused":false}`) |
 | GET | `/api/v1/settings` | Effective settings (secrets redacted) |
 | GET | `/api/v1/jobs` | List jobs (optional `state` query: `pending`, `in_progress`, `active`) |
 | GET | `/api/v1/jobs/{id}` | Job detail |
@@ -281,6 +282,28 @@ Each service serves its own OpenAPI 3.1 spec and a browsable Redoc page:
 | GET | `/api/v1/vms/{name}` | VM detail including IP |
 | DELETE | `/api/v1/vms/{name}` | Delete a VM |
 | POST | `/api/v1/images/pull` | Pull an image (body `{"name":"...","isInsecure":false}`) |
+
+### Pausing an executor
+
+Send this request to the executor you want to pause. Set `paused` to `false` to resume it.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"paused":true}' http://127.0.0.1:3250/api/v1/pause
+```
+
+The response reports the applied state. Repeating the same request is safe. A pause lasts
+until you resume the executor or restart its process. VMs already starting or running can
+finish, so an existing runner can still receive a matching GitHub job. Wait for
+`activeVirtualMachines` to reach zero before taking a host offline. During a pause, you can
+still inspect or cancel jobs. Direct webhooks queue work for resume, and direct dispatch
+returns HTTP 409 with reason `paused` even when forced.
+
+Upgrade both the executors and router so the router can read `paused` from `/status` and report
+it in `/api/v1/hosts` under `lastStatus`. Paused executors remain reachable and contribute
+no available hosts or VM slots. The router tries other eligible hosts and keeps a job queued
+when all eligible hosts are paused, including a job pinned to one paused host. Older executors
+omit `paused` and remain eligible for work.
 
 ### Fleet inventory and GitHub attribution
 

@@ -289,6 +289,44 @@ final class RouterReconciliationTests: XCTestCase {
 
 }
 
+extension RouterReconciliationTests {
+    func testPausePreservesPinsAndRoutesRecoveredJobsToAvailableHosts() async {
+        let reconciler = StubReconciler(snapshot: snapshot(jobs: [queuedJob(id: 2)]))
+        await reconciler.setStatus(jobStatus(id: 2))
+        let handler = await makeHandler(reconciler: reconciler, hosts: [
+            makeHost(hostname: "first"), makeHost(hostname: "second", priority: 1)
+        ])
+        HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 1, paused: true), hostname: "first.test")
+        HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0, paused: true), hostname: "second.test")
+        let outcome = await handler.dispatch(id: 1, labels: labels, pinnedHostname: "first", force: true)
+        guard case .noHostAvailable = outcome else { return XCTFail("Paused host accepted dispatch") }
+        await handler.reconcileGitHubJobs()
+        let host = await handler.host(named: "first")
+        let counts = await handler.statusCounts()
+        XCTAssertEqual(host?.reachable, true)
+        XCTAssertEqual(host?.lastStatus?.paused, true)
+        XCTAssertEqual(host?.lastStatus?.activeVirtualMachines, 1)
+        XCTAssertEqual(counts.availableHosts, 0)
+        XCTAssertEqual(counts.availableVirtualMachines, 0)
+        XCTAssertEqual(counts.pendingJobsUnsent, 2)
+        XCTAssertFalse(HandlerReconciliationURLProtocol.requests.contains { $0.path == "/router" })
+
+        // A legacy host missing the pause field is still eligible for unpinned work.
+        HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0), hostname: "second.test")
+        await handler.updateStatus()
+        let pinned = await handler.job(id: 1)
+        let unpinned = await handler.job(id: 2)
+        XCTAssertNil(pinned?.sentToHost)
+        XCTAssertEqual(unpinned?.sentToHost, "second")
+
+        HandlerReconciliationURLProtocol.setStatus(hostStatus(activeMachines: 0, paused: false), hostname: "first.test")
+        await handler.updateStatus()
+        await handler.updateStatus()
+        let sends = HandlerReconciliationURLProtocol.requests.filter { $0.path == "/router" }
+        XCTAssertEqual(sends.map(\.hostname), ["second.test", "first.test"])
+    }
+}
+
 private extension RouterReconciliationTests {
     func executorJob(id: Int, vmName: String?) -> ExecutorJobDTO {
         ExecutorJobDTO(
@@ -298,11 +336,11 @@ private extension RouterReconciliationTests {
         )
     }
 
-    func hostStatus(activeMachines: Int) -> TartHostStatus {
+    func hostStatus(activeMachines: Int, paused: Bool? = nil) -> TartHostStatus {
         TartHostStatus(
             inProgressJobs: 0, pendingJobs: 0, startedPendingJobs: 0,
             activeVirtualMachines: activeMachines, virtualMachineLimit: 2,
-            cpuLimit: 10, cpuUsed: 0, totalMemory: 28_672, memoryUsed: 0
+            cpuLimit: 10, cpuUsed: 0, totalMemory: 28_672, memoryUsed: 0, paused: paused
         )
     }
 

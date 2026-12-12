@@ -45,6 +45,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/ExecutorStatusResponse"
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /pause:
+    post:
+      tags: [Jobs]
+      summary: Pause or resume new VM starts
+      description: >-
+        Set paused to true to stop new VM starts while existing machines finish.
+        Set it to false to resume scheduling pending jobs. Repeated requests are safe.
+        The executor starts unpaused after a restart.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExecutorPauseState" }
+      responses:
+        "200":
+          description: Confirmed pause state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutorPauseState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /settings:
     get:
       tags: [Settings]
@@ -174,9 +195,9 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409":
           description: >-
-            Nothing was started. `virtual_machine_exists` means a machine for this job id is
-            already running here and `force` will not override it — cancel the job first.
-            `already_tracked` and `at_capacity` are both overridden by `force`.
+            Nothing was started. Resume a `paused` executor before dispatching work.
+            `virtual_machine_exists` means a machine for this job id is already running here.
+            `force` only overrides `already_tracked` and `at_capacity`.
           content:
             application/json:
               schema:
@@ -424,6 +445,11 @@ components:
       description: >-
         `pending` = queued; `in_progress` = reported running by GitHub; `active` = a VM still
         exists for the job though it is no longer tracked as pending/in-progress.
+    ExecutorPauseState:
+      type: object
+      required: [paused]
+      properties:
+        paused: { type: boolean }
     ExecutorStatusResponse:
       type: object
       required:
@@ -431,6 +457,9 @@ components:
          virtualMachineLimit, cpuLimit, cpuUsed, totalMemory, memoryUsed]
       properties:
         hostname: { type: string }
+        paused:
+          type: boolean
+          description: True when new VM starts are blocked. Older executors omit this field.
         inProgressJobs: { type: integer }
         pendingJobs: { type: integer }
         startedPendingJobs: { type: integer }
@@ -572,10 +601,10 @@ components:
         cancelledCount: { type: [integer, "null"] }
     DispatchSkipReason:
       type: string
-      enum: [virtual_machine_exists, already_tracked, at_capacity, label_mismatch, no_host_available]
+      enum: [virtual_machine_exists, paused, already_tracked, at_capacity, label_mismatch, no_host_available]
       description: >-
-        Why nothing was started. `virtual_machine_exists` is never overridden by `force`;
-        `already_tracked` and `at_capacity` are. `no_host_available` is router-only.
+        Why nothing was started. `force` only overrides `already_tracked` and `at_capacity`.
+        `no_host_available` is router-only.
     ExecutorDispatchRequest:
       type: object
       required: [id, labels]
@@ -599,7 +628,7 @@ components:
           description: >-
             Bypasses the already-tracked and capacity guards. Deliberately over-commits the host
             past `tart.numberOfVirtualMachines`, ignoring `cpuLimit` and `totalMemory`. Never
-            bypasses the existing-machine guard.
+            bypasses pause or the existing-machine guard.
     ExecutorDispatchResponse:
       type: object
       required: [started, jobId, hostname, forced]

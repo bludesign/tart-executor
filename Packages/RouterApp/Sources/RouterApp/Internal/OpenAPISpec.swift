@@ -139,7 +139,8 @@ paths:
       description: >-
         Queues a GitHub Actions job the router never received a webhook for, or received and
         lost, and places it exactly like a webhook-delivered job: by executor priority, honouring
-        each host's capacity and CPU/memory limits.
+        each host's capacity and CPU/memory limits. Paused hosts are excluded even
+        when using `force`. Jobs pinned to a paused host stay queued until it resumes.
 
 
         Unlike the webhook path, this reports when nothing could take the job
@@ -153,7 +154,7 @@ paths:
         "200":
           description: >-
             The job was placed on an executor (`started: true`), or it was accepted and queued
-            but no executor had capacity (`started: false`, `reason: no_host_available`).
+            but no eligible executor was available (`started: false`, `reason: no_host_available`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RouterDispatchResponse" }
@@ -262,6 +263,9 @@ components:
         [inProgressJobs, pendingJobs, startedPendingJobs, activeVirtualMachines,
          virtualMachineLimit, cpuLimit, cpuUsed, totalMemory, memoryUsed]
       properties:
+        paused:
+          type: boolean
+          description: True when the executor blocks new VM starts. Older executors omit this field.
         inProgressJobs: { type: integer }
         pendingJobs: { type: integer }
         startedPendingJobs: { type: integer }
@@ -291,8 +295,12 @@ components:
         pendingJobs: { type: integer }
         pendingJobsUnsent: { type: integer }
         pendingJobsQueued: { type: integer }
-        availableVirtualMachines: { type: integer }
-        availableHosts: { type: integer }
+        availableVirtualMachines:
+          type: integer
+          description: Remaining VM capacity on reachable, unpaused executors.
+        availableHosts:
+          type: integer
+          description: Number of reachable, unpaused executors.
     RouterHostConfigDTO:
       type: object
       required: [hostname, url, priority]

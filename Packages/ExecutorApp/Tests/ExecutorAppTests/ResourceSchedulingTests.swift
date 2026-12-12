@@ -6,6 +6,47 @@ import VirtualMachineDomain
 import XCTest
 
 final class ResourceSchedulingTests: XCTestCase {
+    func testPausedExecutorDrainsExistingMachinesAndRejectsNewRouterWork() async {
+        let handler = makeHandler()
+        let running = makeJob(id: 1, action: .routerStart, cpu: 2, memory: 4_096)
+        _ = await handler.handle(pendingJob: running)
+        await handler.setPaused(true)
+        let duplicate = await handler.handle(pendingJob: running)
+        let accepted = await handler.handle(pendingJob: makeJob(id: 2, action: .routerStart, cpu: 2, memory: 4_096))
+        let status = await handler.jobStatus
+        let active = await handler.activeJobs.values.first
+        XCTAssertTrue(duplicate)
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(status.virtualMachines, 1)
+        XCTAssertEqual(status.pendingJobs, 0)
+        XCTAssertEqual(active?.jobId, 1)
+        XCTAssertEqual(active?.task.isCancelled, false)
+        await handler.cancelAll()
+    }
+
+    func testResumeFillsOpenSlotsWithEligibleDirectJobsOnlyOnce() async {
+        let handler = makeHandler()
+        await handler.setPaused(true)
+        let first = makeJob(id: 1, action: .queued, cpu: 7, memory: 24_576)
+        let blocked = makeJob(id: 2, action: .queued, cpu: 7, memory: 24_576)
+        let small = makeJob(id: 3, action: .queued, cpu: 2, memory: 4_096)
+        for job in [first, blocked, small] {
+            _ = await handler.handle(pendingJob: job)
+        }
+        let paused = await handler.jobStatus
+        XCTAssertEqual(paused.pendingJobs, 3)
+        XCTAssertEqual(paused.virtualMachines, 0)
+        await handler.setPaused(false)
+        await handler.setPaused(false)
+        let resumed = await handler.jobStatus
+        XCTAssertTrue(first.didStart)
+        XCTAssertFalse(blocked.didStart)
+        XCTAssertTrue(small.didStart)
+        XCTAssertEqual(resumed.virtualMachines, 2)
+        XCTAssertEqual(resumed.cpuUsed, 9)
+        await handler.cancelAll()
+    }
+
     func testRouterStartRejectsSecondLargeJobButAcceptsSmallJob() async {
         let handler = makeHandler()
         let large = makeJob(id: 1, action: .routerStart, cpu: 7, memory: 24_576)

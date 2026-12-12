@@ -8,6 +8,50 @@ import VirtualMachineDomain
 import XCTest
 
 final class ObservationAPITests: XCTestCase {
+    func testPauseRequiresAuthenticationAndBooleanState() async {
+        let server = makeServer()
+        let denied = await server.pauseResponse(for: request(path: "/api/v1/pause", body: Data(#"{"paused":true}"#.utf8)))
+        XCTAssertEqual(denied.statusCode, .unauthorized)
+        for body in ["{}", #"{"paused":"false"}"#, "bad JSON"] {
+            let response = await server.pauseResponse(for: request(path: "/api/v1/pause", body: Data(body.utf8), token: "test-token"))
+            XCTAssertEqual(response.statusCode, .badRequest)
+        }
+        let status = await server.jobHandler.jobStatus
+        XCTAssertFalse(status.paused)
+    }
+
+    func testPauseIsIdempotentAndResetsOnRestart() async throws {
+        let server = makeServer()
+        for paused in [true, true, false, false, true] {
+            let body = try JSONEncoder.api.encode(ExecutorPauseState(paused: paused))
+            let response = await server.pauseResponse(for: request(path: "/api/v1/pause", body: body, token: "test-token"))
+            XCTAssertEqual(response.statusCode, .ok)
+            let state = try await JSONDecoder.api.decode(ExecutorPauseState.self, from: response.bodyData)
+            let status = await server.jobHandler.jobStatus
+            XCTAssertEqual(state.paused, paused)
+            XCTAssertEqual(status.paused, paused)
+        }
+        let restarted = await makeServer().jobHandler.jobStatus
+        XCTAssertFalse(restarted.paused)
+    }
+
+    func testPausedDispatchRejectsForceWithoutQueuing() async throws {
+        let server = makeServer()
+        await server.jobHandler.setPaused(true)
+        for force in [false, true] {
+            let dispatch = ExecutorDispatchRequest(id: 42, labels: ["runner", "image"], force: force)
+            let body = try JSONEncoder.api.encode(dispatch)
+            let response = await server.dispatchResponse(for: request(path: "/api/v1/jobs/dispatch", body: body, token: "test-token"))
+            XCTAssertEqual(response.statusCode, .conflict)
+            let result = try await JSONDecoder.api.decode(ExecutorDispatchResponse.self, from: response.bodyData)
+            XCTAssertEqual(result.reason, .paused)
+            XCTAssertEqual(result.forced, force)
+            XCTAssertFalse(result.started)
+        }
+        let jobs = await server.jobHandler.jobsSnapshot()
+        XCTAssertTrue(jobs.isEmpty)
+    }
+
     func testAuthenticationPrecedesObservationProcessing() async throws {
         let server = makeServer()
         let response = await server.jobObservationsResponse(for: request(body: Data("bad JSON".utf8)))
@@ -40,9 +84,9 @@ final class ObservationAPITests: XCTestCase {
         }
     }
 
-    private func request(body: Data, token: String? = nil) -> HTTPRequest {
+    private func request(path: String = "/api/v1/github/job-observations", body: Data, token: String? = nil) -> HTTPRequest {
         HTTPRequest(
-            method: .POST, version: .http11, path: "/api/v1/github/job-observations", query: [],
+            method: .POST, version: .http11, path: path, query: [],
             headers: token.map { [.authorization: "Bearer \($0)"] } ?? [:], body: body
         )
     }
