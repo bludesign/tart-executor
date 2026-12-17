@@ -14,7 +14,7 @@ let package = Package(
     dependencies: [
         .package(path: "../VirtualMachine"),
         .package(path: "../GitHub"),
-        .package(url: "https://github.com/jpsim/Yams.git", from: "6.3.0")
+        .package(url: "https://github.com/jpsim/Yams.git", from: "6.4.1")
     ],
     targets: [
         .target(name: "EnvironmentSettings", dependencies: [

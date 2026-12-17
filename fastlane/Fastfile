@@ -1,5 +1,5 @@
 opt_out_usage
-fastlane_version '2.220.0'
+fastlane_version '2.243.0'
 
 default_platform :mac
 

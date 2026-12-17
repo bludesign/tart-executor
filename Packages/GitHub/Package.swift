@@ -17,7 +17,7 @@ let package = Package(
     dependencies: [
         .package(path: "../Logging"),
         .package(path: "../Networking"),
-        .package(url: "https://github.com/Kitura/Swift-JWT", from: "4.0.0")
+        .package(url: "https://github.com/Kitura/Swift-JWT", from: "4.0.2")
     ],
     targets: [
         .target(name: "GitHubData", dependencies: [

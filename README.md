@@ -460,7 +460,7 @@ Pull requests with bugfixes and new features are much appreciated. We are happy 
 
 ### Building with Swift
 
-Use [Swift 6.4.3](https://www.swift.org/install/macos/) with Xcode 27.2. Swiftly reads the version from `.swift-version`. If you installed the Swift.org toolchain alongside Xcode, select it for the current shell before building.
+Use [Swift 6.4.4](https://www.swift.org/install/macos/) with Xcode 27.2. Swiftly reads the version from `.swift-version`. If you installed the Swift.org toolchain alongside Xcode, select it for the current shell before building.
 
 ```bash
 toolchain="$HOME/Library/Developer/Toolchains/swift-$(cat .swift-version)-RELEASE.xctoolchain"
@@ -469,7 +469,7 @@ swift --version
 swift build
 ```
 
-All packages use Swift tools 6.4 and Swift 6 language mode. The release workflow uses Ruby 3.4.13 from `.tool-versions` and Bundler 2.7.2 from `Gemfile.lock`.
+All packages use Swift tools 6.4 and Swift 6 language mode. The release workflow uses Ruby 4.0.10 from `.tool-versions` and Bundler 4.1.2 from `Gemfile.lock`.
 
 ### Resolving SSH dependencies
 
