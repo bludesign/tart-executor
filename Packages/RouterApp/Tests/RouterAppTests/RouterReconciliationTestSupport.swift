@@ -13,6 +13,7 @@ actor StubReconciler: RouterGitHubReconciling {
     private var ownershipFails = false
     private var ownership: [String: [ExecutorJobDTO]]?
     private var lookupGate: ReconciliationGate?
+    private var gatedJobID: Int?
     private(set) var lookupCount = 0
 
     init(snapshot: GitHubQueuedJobsResponse) { self.snapshot = snapshot }
@@ -20,7 +21,10 @@ actor StubReconciler: RouterGitHubReconciling {
     func setStatus(_ status: GitHubJobStatusDTO) { statuses[status.id] = status }
     func setScanFailure(_ fail: Bool) { scanFails = fail }
     func setLookupFailure(_ fail: Bool) { lookupFails = fail }
-    func setLookupGate(_ gate: ReconciliationGate) { lookupGate = gate }
+    func setLookupGate(_ gate: ReconciliationGate, for id: Int? = nil) {
+        lookupGate = gate
+        gatedJobID = id
+    }
     func setOwnership(_ jobs: [String: [ExecutorJobDTO]]) { ownership = jobs }
     func setOwnershipFailure(_ fail: Bool) { ownershipFails = fail }
     func setDefaultOwnership(hostnames: [String]) {
@@ -41,7 +45,7 @@ actor StubReconciler: RouterGitHubReconciling {
         lookupCount += 1
         if lookupFails { throw ReconciliationTestError.httpStatus(403) }
         guard let status = statuses[id] else { throw ReconciliationTestError.httpStatus(404) }
-        if let gate = lookupGate {
+        if let gate = lookupGate, gatedJobID == nil || gatedJobID == id {
             lookupGate = nil
             await gate.wait()
         }

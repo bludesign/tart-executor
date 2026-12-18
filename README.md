@@ -215,6 +215,8 @@ If a router delivery times out or an old allocation is still being deleted, the 
 
 The router checks up to four missing placements concurrently without delaying unrelated jobs. If GitHub assigns a runner to another job, the router can reserve that job's unassigned VM for the displaced job when the labels and host pin match.
 
+If a VM shows a different running job but the executor's `assignedJobId` is empty, the router may have missed the other job's webhook. During reconciliation it uses the scan's `runnerJobs` to identify that job, then checks both jobs directly with GitHub. The original job must still be queued and the other job must be running on that exact VM. The router then informs the executor of the assignment and checks the fleet for an existing replacement before starting another VM. This also works after a router restart.
+
 For jobs queued directly on an executor, a VM that fails or exits before the job starts is retried after 30 seconds. With GitHub scanning configured and the repository known, a fresh job lookup must confirm the job is still queued. A failed or mismatched lookup defers the retry. Without that configuration, retries rely on webhooks and local tracking. Completion or cancellation stops retries. A pause delays them until capacity becomes available after resume. Standalone executors also rotate through up to four running jobs per pass to recover missed lifecycle events using exact GitHub lookups.
 
 The management API also supports manual recovery without GitHub credentials of your own:
