@@ -147,8 +147,8 @@ actor RouterJobHandler {
         repeat {
             needsAnotherUpdate = false
             await pollHostStatuses()
-            let checkedForceRequests = await reconcilePlacements()
-            await sendQueuedJobs(checkedForceRequests: checkedForceRequests)
+            let checkedRequests = await reconcilePlacements()
+            await sendQueuedJobs(checkedRequests: checkedRequests)
         } while needsAnotherUpdate
     }
 

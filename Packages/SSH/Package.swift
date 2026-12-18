@@ -16,7 +16,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Logging"),
-        .package(url: "https://github.com/apple/swift-nio.git", from: "2.106.0"),
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.106.1"),
         // Require the CVE-2026-43798 fix on Citadel's 0.3.x dependency line.
         .package(url: "https://github.com/Wellz26/swift-nio-ssh.git", .upToNextMinor(from: "0.3.8")),
         .package(url: "https://github.com/orlandos-nl/Citadel", exact: "0.12.1")

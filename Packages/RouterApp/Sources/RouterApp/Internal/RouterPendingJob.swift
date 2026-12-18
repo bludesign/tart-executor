@@ -31,9 +31,9 @@ final class RouterPendingJob: Identifiable {
     /// rather than adding a second, unauthenticated path to an executor.
     let pinnedHostname: String?
     /// A replacement request for the same job must pass its own inventory check.
+    let requestID = UUID()
     /// Only set by a management dispatch, never copied from webhook input.
-    let forceRequestID: UUID?
-    var force: Bool { forceRequestID != nil }
+    let force: Bool
     let receivedAt = Date()
     private(set) var sentAt: Date?
     /// A transport failure can happen after admission. Block further sends until inventory
@@ -69,7 +69,7 @@ final class RouterPendingJob: Identifiable {
         self.headers = headers
         self.bodyData = bodyData
         self.pinnedHostname = pinnedHostname
-        forceRequestID = force ? UUID() : nil
+        self.force = force
     }
 
     func resourceRequirements(for status: TartHostStatus) -> ResourceRequirements {

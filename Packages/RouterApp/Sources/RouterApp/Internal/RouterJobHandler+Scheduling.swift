@@ -4,7 +4,7 @@ import TartCommon
 extension RouterJobHandler {
     /// Aggregate VM counts cannot identify which runner failed. Confirm the exact job is
     /// absent from the fleet before releasing a placement or retrying a lost response.
-    /// Return the exact requests checked in this pass so a forced dispatch cannot
+    /// Return the exact requests checked in this pass so a replacement cannot
     /// reuse an earlier poll after waiting for capacity or a host to resume.
     @discardableResult
     func reconcilePlacements(now: Date = Date()) async -> Set<UUID> {
@@ -43,7 +43,7 @@ extension RouterJobHandler {
             job.borrowedRunner = nil
             job.sentToHost = nil
         }
-        return Set(candidates.compactMap(\.forceRequestID))
+        return Set(candidates.map(\.requestID))
     }
 
     private func reconcileAllocation(_ job: RouterPendingJob, ownership: Inventory) -> Bool {
@@ -102,10 +102,10 @@ extension RouterJobHandler {
             !job.cancellationRequested && job.uncertainHost == nil && job.workflowJob.action == .queued
     }
 
-    func sendQueuedJobs(checkedForceRequests: Set<UUID>) async {
+    func sendQueuedJobs(checkedRequests: Set<UUID>) async {
         // Recheck identity on both sides of every suspension.
         for job in jobs.values.sorted(by: { $0.receivedAt < $1.receivedAt }) where needsDispatch(job) {
-            if let request = job.forceRequestID, !checkedForceRequests.contains(request) { continue }
+            if job.force || job.displacedRunner != nil, !checkedRequests.contains(job.requestID) { continue }
             await sendQueuedJob(job)
         }
     }

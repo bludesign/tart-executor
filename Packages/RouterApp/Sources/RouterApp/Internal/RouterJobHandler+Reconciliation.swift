@@ -32,6 +32,7 @@ extension RouterJobHandler {
                 < (recoveryAttemptedAt[rhs.id] ?? .distantPast, rhs.createdAt, rhs.id)
         }
         let candidateIDs = Set(candidates.map(\.id))
+        let hints = assignmentHints(from: runnerObservations)
         recoveryAttemptedAt = recoveryAttemptedAt.filter { candidateIDs.contains($0.key) }
         var recoveryLookups = 0
         for queued in candidates {
@@ -45,12 +46,18 @@ extension RouterJobHandler {
             guard runnerLabels.isSubset(of: Set(queued.labels)) else { continue }
             guard let ownership else { continue }
             // Executor demand survives displacement. A VM-only entry follows the assignment.
-            guard !ownership.values.contains(where: { runners in
-                runners.contains { runner in
-                    runner.assignedJobId == queued.id ||
-                        (runner.id == queued.id && (runner.tracksCreator || runner.assignedJobId == nil))
-                }
-            }) else { continue }
+            let owners = ownership.values.joined().filter { runner in
+                runner.assignedJobId == queued.id ||
+                    (runner.id == queued.id && (runner.tracksCreator || runner.assignedJobId == nil))
+            }
+            var hint: AssignmentHint?
+            if let owner = owners.first {
+                // After a restart, only investigate a lone reservation with evidence
+                // that another job may be using that exact runner.
+                guard owners.count == 1, let name = owner.vmName, let candidate = hints[name],
+                      candidate.canDisplace(queued.id, on: owner) else { continue }
+                hint = candidate
+            }
             recoveryLookups += 1
             recoveryAttemptedAt[queued.id] = Date()
             do {
@@ -84,14 +91,24 @@ extension RouterJobHandler {
                     pinnedHostname: nil,
                     repository: status.repository
                 )
+                var assignment: RunnerEvent?
+                if let hint {
+                    guard recoveryLookups < 40, Date() < deadline else { break }
+                    recoveryLookups += 1
+                    guard let event = await verifyAssignment(hint),
+                          jobs[job.id] == nil, completedJobs[job.id] == nil else { continue }
+                    assignment = event
+                }
                 for host in hosts {
                     guard let busy = ownership[host.hostname]?.first(where: { $0.id == job.id }),
-                          let name = busy.vmName, let assigned = busy.assignedJobId else { continue }
+                          let name = busy.vmName, assignment == nil || assignment?.runnerName == name,
+                          let assigned = busy.assignedJobId ?? assignment?.jobId else { continue }
                     displace(job, from: host, name: name, assignedTo: assigned, ownership: ownership)
                     break
                 }
                 jobs[job.id] = job
                 reconciledAt[job.id] = Date()
+                if let assignment { await sendRunnerEvent(assignment) }
                 logger.info("Job Router Recovered Missed Queued Job", job: job)
             } catch {
                 logger.error("Job Router Recovery Status Failed", error: error, [LogParameterKey.jobId: "\(queued.id)"])
@@ -110,7 +127,7 @@ extension RouterJobHandler {
                 let status = try await reconciler.job(id: job.id, repository: repository)
                 guard jobs[job.id] === job else { continue }
                 if let context = status.github { runnerObservations.append(context) }
-                await applyGitHubStatus(status, to: job, ownership: ownership)
+                await applyGitHubStatus(status, to: job, ownership: ownership, hints: hints)
             } catch {
                 logger.error("Job Router Reconciliation Status Failed", job: job, error: error)
             }
@@ -125,6 +142,49 @@ extension RouterJobHandler {
         }
     }
 
+    struct AssignmentHint {
+        let jobID: Int
+        let repository: String
+        let runnerName: String
+
+        func canDisplace(_ id: Int, on runner: ExecutorJobDTO) -> Bool {
+            jobID != id && runner.vmName == runnerName && !runner.tracksCreator && runner.assignedJobId == nil &&
+                ["ready", "running", "activity_unknown"].contains(runner.vmState)
+        }
+    }
+
+    /// A job whose webhooks never arrived can take a runner from another repository.
+    /// Only use the scan to find candidates. Tracked jobs already have exact status checks.
+    private func assignmentHints(from observations: [GitHubJobContext]) -> [String: AssignmentHint] {
+        var hints = [String: AssignmentHint]()
+        for observation in observations {
+            guard observation.status == "in_progress", let name = observation.runnerName, !name.isEmpty,
+                  let id = Int(observation.workflowJobId), id > 0, String(id) == observation.workflowJobId,
+                  let repository = observation.repository, !repository.isEmpty,
+                  jobs[id] == nil, completedJobs[id] == nil else { continue }
+            hints[name] = AssignmentHint(jobID: id, repository: repository, runnerName: name)
+        }
+        return hints
+    }
+
+    /// The creator has just been confirmed queued. Require an independent, fresh
+    /// GitHub lookup of the other job on this exact runner before changing ownership.
+    private func verifyAssignment(_ hint: AssignmentHint) async -> RunnerEvent? {
+        guard let reconciler, !Task.isCancelled, jobs[hint.jobID] == nil, completedJobs[hint.jobID] == nil else { return nil }
+        do {
+            let status = try await reconciler.job(id: hint.jobID, repository: hint.repository)
+            guard !Task.isCancelled, jobs[hint.jobID] == nil, completedJobs[hint.jobID] == nil,
+                  status.id == hint.jobID, status.repository == hint.repository,
+                  status.status == "in_progress", status.runnerName == hint.runnerName else { return nil }
+            return RunnerEvent(jobId: status.id, runnerName: hint.runnerName, completed: false, labels: Set(status.labels))
+        } catch {
+            logger.error("Job Router Runner Assignment Lookup Failed", error: error, [
+                LogParameterKey.jobId: "\(hint.jobID)", LogParameterKey.vmName: hint.runnerName
+            ])
+            return nil
+        }
+    }
+
     func rememberCompletedJob(id: Int) {
         let now = Date()
         completedJobs = completedJobs.filter { now.timeIntervalSince($0.value) < 86_400 }
@@ -134,7 +194,9 @@ extension RouterJobHandler {
         completedJobs[id] = now
     }
 
-    func applyGitHubStatus(_ status: GitHubJobStatusDTO, to job: RouterPendingJob, ownership: Inventory?) async {
+    func applyGitHubStatus(
+        _ status: GitHubJobStatusDTO, to job: RouterPendingJob, ownership: Inventory?, hints: [String: AssignmentHint] = [:]
+    ) async {
         guard status.id == job.id, status.repository == job.repository else { return }
         if let context = status.github {
             let merged = job.workflowJob.github.map { $0.merging(context) } ?? context
@@ -143,6 +205,18 @@ extension RouterJobHandler {
             )
         }
         switch status.status {
+        case "queued":
+            guard !hints.isEmpty, job.workflowJob.action == .queued, !job.cancellationRequested,
+                  let host = job.sentToHost ?? job.uncertainHost, let ownership,
+                  let runner = ownership[host.hostname]?.first(where: { job.reserved($0, on: host) }),
+                  let name = runner.vmName, let hint = hints[name], hint.canDisplace(job.id, on: runner),
+                  let event = await verifyAssignment(hint) else { return }
+            // A webhook or cancellation may have changed the placement during the lookup.
+            guard jobs[job.id] === job, job.workflowJob.action == .queued, !job.cancellationRequested,
+                  job.repository == status.repository, job.sentToHost === host || job.uncertainHost === host,
+                  job.reserved(runner, on: host) else { return }
+            displace(job, from: host, name: name, assignedTo: event.jobId, ownership: ownership)
+            await sendRunnerEvent(event)
         case "completed":
             finishJob(id: job.id)
             await completeRunner(

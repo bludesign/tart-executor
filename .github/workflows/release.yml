@@ -106,10 +106,11 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Set up homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # 2026.12.07.1
+        uses: Homebrew/actions/setup-homebrew@0b16b605ebbe8881267b416ec353d8c56db035f2 # 2026.12.16.1
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
+          rubygems: '4.1.2'
           bundler-cache: true
       - name: Set up Swift
         # Manual releases can check out a tag that predates the setup script.
