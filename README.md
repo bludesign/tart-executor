@@ -456,6 +456,28 @@ You can also set memory and CPU labels on jobs to override the number of CPUs or
 
 From the time a job is started to a VM being booted and ready to start that job is around 25 seconds. The performace of the Tart VM depends on the CPUs and memory set for that VM.
 
+## Signing and Homebrew releases
+
+Merging a pull request into `main` creates the next patch tag and releases
+both binaries. To publish an existing tag, run **Release** from `main` and
+supply a `vMAJOR.MINOR.PATCH` tag pointing to a commit on that branch.
+Pushing a tag alone does not trigger a release.
+
+The `match` environment uses `MATCH_APP_CLIENT_ID` for read-only access to
+`bludesign/certificates`. Vault supplies the Match password, Apple credentials
+and signing keychain. The separate `homebrew` job uses `HOMEBREW_APP_CLIENT_ID`
+to update both formulas in `bludesign/homebrew-tart`. Configure both client IDs
+as repository variables with matching GitHub App federation policies.
+
+For local signing, keep 1Password references for `CONNECT_API_KEY`,
+`CONNECT_API_KEY_ID`, `CONNECT_API_ISSUER_ID`, `MATCH_GIT_URL` and
+`MATCH_PASSWORD` in the ignored `.env`. Use the Fastlane Server item and an
+SSH identity with access to `git@github.com:bludesign/certificates.git`.
+
+```sh
+op run --env-file=.env -- bundle exec fastlane certificates readonly:true
+```
+
 ## 👩‍💻 How can I contribute?
 
 Pull requests with bugfixes and new features are much appreciated. We are happy to review PRs and merge them once they are ready.
