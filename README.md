@@ -458,20 +458,34 @@ From the time a job is started to a VM being booted and ready to start that job 
 
 ## Signing and Homebrew releases
 
-Merging a pull request into `main` creates the next patch tag. The dispatch
-job starts a separate **Release** run on `main` so the signing and Homebrew
-environments can remain restricted to that branch. The release verifies that
-the tag points to the merged commit before signing either binary.
+Merging a pull request into `main` starts two runs of the
+[Release workflow](.github/workflows/release.yml).
 
-To publish an existing tag, run **Release** from `main`, enter a
-`vMAJOR.MINOR.PATCH` tag from that branch's history, and leave `merge_sha`
-blank. Pushing a tag alone does not trigger a release.
+1. **Tag merged PR** creates the next patch tag or reuses the tag already on
+   the merged commit. Open the `dispatch` job log for the link to the second run.
+2. **Release** runs on `main` so both deployment environments can stay restricted
+   to that branch. It verifies the tag against the merge commit, signs and
+   notarizes `tart-executor` and `tart-router`, publishes both ZIP files to
+   GitHub Releases, then updates both Homebrew formulas.
+
+### Retrying a release
+
+Check the second run before retrying. If it stays queued with **zero jobs**,
+Tart has no job to assign to a VM. If cancellation also fails, follow
+[GitHub's guidance for stuck runs](https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#canceling-workflows).
+Avoid starting a second release while the first can still publish to the same tap.
+
+To publish an existing tag, select **Actions → Release → Run workflow**, choose
+`main`, enter a `vMAJOR.MINOR.PATCH` tag from that branch's history, and leave
+`merge_sha` blank. Pushing a tag alone does not trigger a release.
+
+### Signing credentials
 
 The `match` environment uses `MATCH_APP_CLIENT_ID` for read-only access to
 `bludesign/certificates`. Vault supplies the Match password, Apple credentials
-and signing keychain. The separate `homebrew` job uses `HOMEBREW_APP_CLIENT_ID`
-to update both formulas in `bludesign/homebrew-tart`. Configure both client IDs
-as repository variables with matching GitHub App federation policies.
+and signing keychain. The `update-homebrew` job uses `HOMEBREW_APP_CLIENT_ID`
+in the `homebrew` environment to update `bludesign/homebrew-tart`. Configure both
+client IDs as repository variables with matching GitHub App federation policies.
 
 For local signing, keep 1Password references for `CONNECT_API_KEY`,
 `CONNECT_API_KEY_ID`, `CONNECT_API_ISSUER_ID`, `MATCH_GIT_URL` and
