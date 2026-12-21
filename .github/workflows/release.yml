@@ -1,4 +1,7 @@
 name: Release
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && format('Release {0}', inputs.tag)
+      || format('Tag merged PR #{0}', github.event.pull_request.number) }}
 
 on:
   pull_request:
@@ -12,6 +15,10 @@ on:
         description: Existing version tag to release
         required: true
         type: string
+      merge_sha:
+        description: Expected merge commit (set automatically for merged pull requests)
+        required: false
+        type: string
 
 jobs:
   tag:
@@ -23,24 +30,35 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout merged code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.merge_commit_sha }}
-      - name: Create next patch tag
+      - name: Find or create the patch tag
         id: tag
         env:
           TARGET_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          latest_version_tag() {
+            git tag --list 'v*.*.*' --sort=-version:refname "$@" \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | head -n 1 || true
+          }
+
           for attempt in {1..5}; do
             git fetch --force --tags origin
-            latest_tag="$(git tag --list 'v*.*.*' --sort=-version:refname \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-              | head -n 1 || true)"
+            # A previous attempt may have pushed the tag before dispatch failed.
+            existing_tag="$(latest_version_tag --points-at "$TARGET_SHA")"
+            if [[ -n "$existing_tag" ]]; then
+              echo "tag=$existing_tag" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
 
+            latest_tag="$(latest_version_tag)"
             if [[ ! "$latest_tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
               echo "No semantic version tag matching vMAJOR.MINOR.PATCH was found" >&2
               exit 1
@@ -61,12 +79,26 @@ jobs:
           echo "Unable to create a unique patch tag after 5 attempts" >&2
           exit 1
 
-  build:
+  # Environment protection evaluates a closed PR as refs/pull/<number>/merge.
+  # Start a separate run on main before requesting either GitHub App token.
+  dispatch:
     needs: tag
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.merged && needs.tag.result == 'success'))
+    if: github.event_name == 'pull_request' && needs.tag.result == 'success'
+    runs-on: [tartelet, "10.0.2.54:5000/tart/macos-golden-gate-xcode:v27.2", "memory:4096", "cpu:2"]
+    permissions:
+      actions: write
+    steps:
+      - name: Start release on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f "tag=$TAG" -f "merge_sha=$MERGE_SHA"
+
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     environment: match
     runs-on: [tartelet, "10.0.2.54:5000/tart/macos-golden-gate-xcode:v27.2", "memory:4096", "cpu:2"]
     permissions:
@@ -84,8 +116,8 @@ jobs:
       - name: Validate release tag against main
         id: release
         env:
-          TAG: ${{ needs.tag.outputs.tag || inputs.tag }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          TAG: ${{ inputs.tag }}
+          MERGE_SHA: ${{ inputs.merge_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

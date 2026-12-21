@@ -458,10 +458,14 @@ From the time a job is started to a VM being booted and ready to start that job 
 
 ## Signing and Homebrew releases
 
-Merging a pull request into `main` creates the next patch tag and releases
-both binaries. To publish an existing tag, run **Release** from `main` and
-supply a `vMAJOR.MINOR.PATCH` tag pointing to a commit on that branch.
-Pushing a tag alone does not trigger a release.
+Merging a pull request into `main` creates the next patch tag. The dispatch
+job starts a separate **Release** run on `main` so the signing and Homebrew
+environments can remain restricted to that branch. The release verifies that
+the tag points to the merged commit before signing either binary.
+
+To publish an existing tag, run **Release** from `main`, enter a
+`vMAJOR.MINOR.PATCH` tag from that branch's history, and leave `merge_sha`
+blank. Pushing a tag alone does not trigger a release.
 
 The `match` environment uses `MATCH_APP_CLIENT_ID` for read-only access to
 `bludesign/certificates`. Vault supplies the Match password, Apple credentials
